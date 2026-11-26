@@ -26,7 +26,7 @@ Q-Rust is a library first (`use q_rust::...`) and a CLI second (`qrust circuit.q
 
 ## Quick start
 
-**Requirements:** Rust 1.75 or newer.
+**Requirements:** Rust 1.87.0 or newer.
 
 ```bash
 git clone https://github.com/Arturacu/Q-Rust

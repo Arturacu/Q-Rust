@@ -168,7 +168,7 @@ fn greedy_sabre_cost(
             // entire routing state. The deterministic scorer will alternate
             // on this edge until the original budget fails on SWAP max + 1.
             // Refinement uses even a failed route's final layout.
-            if (max_swaps - swap_count) % 2 == 0 {
+            if (max_swaps - swap_count).is_multiple_of(2) {
                 layout.swap_physical(best_swap.0, best_swap.1);
             }
             return (f64::INFINITY, layout);

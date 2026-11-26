@@ -814,7 +814,7 @@ fn cost_lane(
                 let used = trial.swaps - state.swaps;
                 let lower = matching_bound(graph, &trial.pos, p.layers.get(end));
                 let score = (used + lower, used, order);
-                if winner.as_ref().map_or(true, |(best, _, _)| score < *best) {
+                if winner.as_ref().is_none_or(|(best, _, _)| score < *best) {
                     winner = Some((score, trial.pos, trial.tokens));
                 }
             }
@@ -1127,7 +1127,7 @@ pub(in crate::transpiler) fn carried_alternative(
             if candidate.swaps < incumbent.swaps
                 && cost[1] <= baseline[1]
                 && cost[2] <= baseline[2]
-                && best_key.as_ref().map_or(true, |best| &key < best)
+                && best_key.as_ref().is_none_or(|best| &key < best)
             {
                 best_key = Some(key);
                 raw_rank = Some(i);

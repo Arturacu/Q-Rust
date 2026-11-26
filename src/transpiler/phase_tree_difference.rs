@@ -175,7 +175,7 @@ fn center(backend: &Backend) -> Option<usize> {
             return None;
         }
         let score = (*d.iter().max()?, d.iter().sum::<usize>(), start);
-        if best.map_or(true, |old| score < old) {
+        if best.is_none_or(|old| score < old) {
             best = Some(score);
         }
     }

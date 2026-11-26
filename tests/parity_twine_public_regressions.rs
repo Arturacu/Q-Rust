@@ -52,7 +52,7 @@ fn network(n: usize, encoded: bool) -> (Circuit, BTreeMap<u64, usize>) {
             let half = if pair == 1 {
                 2.0_f64.powi(-80)
             } else {
-                (if pair % 2 == 0 { 1.0 } else { -1.0 }) * pair as f64 * 2.0_f64.powi(-20)
+                (if pair.is_multiple_of(2) { 1.0 } else { -1.0 }) * pair as f64 * 2.0_f64.powi(-20)
             };
             *expected.entry(half.to_bits()).or_insert(0) += 2;
             *expected.entry((-half).to_bits()).or_insert(0) += 1;

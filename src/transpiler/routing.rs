@@ -1096,7 +1096,7 @@ impl BeamSabrePass {
                     );
                     if depth_candidate
                         .as_ref()
-                        .map_or(true, |previous| output.depth() < previous.circuit.depth())
+                        .is_none_or(|previous| output.depth() < previous.circuit.depth())
                     {
                         depth_candidate = Some(RoutingOutputCandidate {
                             circuit: output,
@@ -1214,7 +1214,7 @@ impl BeamSabrePass {
                                 &single_q_ops,
                             );
                             let swaps = route.cumulative_cost as usize / 3;
-                            if alternate_best.as_ref().map_or(true, |previous| {
+                            if alternate_best.as_ref().is_none_or(|previous| {
                                 (swaps, routed.depth())
                                     < (previous.swaps_inserted, previous.circuit.depth())
                             }) {

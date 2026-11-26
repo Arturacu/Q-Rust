@@ -276,7 +276,7 @@ pub(super) fn try_admit(source: &Circuit, config: &TranspilerConfig) -> Option<A
         })
         .flatten();
     let selected = difference.filter(|d| {
-        incumbent.as_ref().map_or(true, |(previous, _)| {
+        incumbent.as_ref().is_none_or(|(previous, _)| {
             d.cx_count
                 < previous
                     .operations

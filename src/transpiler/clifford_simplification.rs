@@ -89,7 +89,7 @@ impl Pauli {
         self
     }
     fn anticommutes(self, other: Self) -> bool {
-        ((self.x & other.z).count_ones() + (self.z & other.x).count_ones()) % 2 != 0
+        !((self.x & other.z).count_ones() + (self.z & other.x).count_ones()).is_multiple_of(2)
     }
 }
 
@@ -405,7 +405,7 @@ fn synthesize(table: Clifford) -> Option<Vec<SmallGate>> {
                     candidate.extend(left_word);
                     if best
                         .as_ref()
-                        .map_or(true, |old| word_cost(&candidate) < word_cost(old))
+                        .is_none_or(|old| word_cost(&candidate) < word_cost(old))
                     {
                         best = Some(candidate);
                     }
@@ -993,7 +993,7 @@ mod tests {
             C::new(0.0, -1.0),
         ][p.phase as usize];
         for column in 0..4 {
-            let sign = if ((column as u8 & p.z).count_ones() % 2) == 0 {
+            let sign = if (column as u8 & p.z).count_ones().is_multiple_of(2) {
                 1.0
             } else {
                 -1.0

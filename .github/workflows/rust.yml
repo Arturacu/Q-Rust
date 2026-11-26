@@ -27,6 +27,14 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --all-features --verbose
 
+  minimum-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87.0
+      - name: Build with the minimum supported Rust version
+        run: cargo +1.87.0 build --locked --workspace --all-targets --all-features
+
   comparison-regressions:
     runs-on: ubuntu-latest
     env:
