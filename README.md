@@ -388,6 +388,22 @@ explicit basis wins. Gate aliases are normalized (`cnot` → `cx`, `u3` → `u`,
 `u1`/`p` → `rz`). Unsupported exact targets return an error before the circuit
 is emitted.
 
+### Structured Fourier routing
+
+At optimization level 3 with a `{u, cx}` target basis, the Fourier router can
+recognize an ordered forward quantum Fourier transform and emit its controlled
+phases directly on the coupling graph. Enable it with
+`phase_tree_routing(true)` and `phase_tree_native_qft(true)` on the configuration
+builder.
+
+For a full-angle transform on the supported 115-site heavy-hex topology,
+`phase_tree_parity_twine(true)` adds the schedule of
+[Dreier et al.](https://arxiv.org/abs/2501.14020). This option is off by default.
+The router checks the required bidirectional edges before using the fixed
+spine. If that schedule is unavailable, routing continues with the existing
+alternatives. Use the initial and final layouts from `transpile_with_report`
+when checking the routed circuit.
+
 ### Custom pass pipelines
 
 ```rust
@@ -401,6 +417,11 @@ let out = pm.run(&circuit)?;
 ```
 
 ### Diagnostics
+
+The routing and synthesis diagnostics add fields to `TranspilationReport`,
+`TwoQubitBlockStats`, and `PostBlockFusionStats`. Library callers that construct
+these structs can use `Default` or struct update syntax. Destructuring with
+`..` accepts the added fields.
 
 Library code is silent by default. Set `Q_RUST_LOG` to any non-empty value other than `"0"` or `"off"` to enable warning-level diagnostics (KAK fallback notices, custom-gate unroll failures, etc.):
 

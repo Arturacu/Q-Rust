@@ -36,6 +36,16 @@ pub trait Pass {
         Ok(self.run(circuit, property_set))
     }
 
+    /// Runs a pass on the previous pass's output. An in-place implementation
+    /// must preserve the results, metadata and errors of borrowed execution.
+    fn try_run_owned(
+        &self,
+        circuit: Circuit,
+        property_set: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        self.try_run(&circuit, property_set)
+    }
+
     /// Returns `true` if this pass only reads the circuit (does not
     /// transform it). Default: `false` (transformation pass).
     ///
@@ -60,6 +70,16 @@ enum PassEntry {
         pass: Box<dyn Pass>,
         predicate: Box<dyn Fn(&PropertySet) -> bool>,
     },
+}
+
+impl PassEntry {
+    fn enabled(&self, properties: &PropertySet) -> Option<&dyn Pass> {
+        match self {
+            Self::Always(pass) => Some(pass.as_ref()),
+            Self::Conditional { pass, predicate } if predicate(properties) => Some(pass.as_ref()),
+            Self::Conditional { .. } => None,
+        }
+    }
 }
 
 /// Sequentially applies a list of [`Pass`]es, sharing a [`PropertySet`].
@@ -132,38 +152,37 @@ impl PassManager {
 
     /// Runs all passes in order, evaluating predicates lazily.
     pub fn run(&mut self, circuit: &Circuit) -> Circuit {
-        let mut current = circuit.clone();
+        let mut current = None;
         for entry in &self.entries {
-            match entry {
-                PassEntry::Always(p) => {
-                    current = p.run(&current, &mut self.property_set);
-                }
-                PassEntry::Conditional { pass, predicate } => {
-                    if predicate(&self.property_set) {
-                        current = pass.run(&current, &mut self.property_set);
-                    }
-                }
+            if let Some(pass) = entry.enabled(&self.property_set) {
+                let input = current.as_ref().unwrap_or(circuit);
+                current = Some(pass.run(input, &mut self.property_set));
             }
         }
-        current
+        current.unwrap_or_else(|| circuit.clone())
+    }
+
+    fn apply(
+        pass: &dyn Pass,
+        input: &Circuit,
+        current: Option<Circuit>,
+        properties: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        match current {
+            Some(circuit) => pass.try_run_owned(circuit, properties),
+            None => pass.try_run(input, properties),
+        }
     }
 
     /// Runs passes in order and stops immediately on the first error.
     pub fn try_run(&mut self, circuit: &Circuit) -> crate::error::Result<Circuit> {
-        let mut current = circuit.clone();
+        let mut current = None;
         for entry in &self.entries {
-            match entry {
-                PassEntry::Always(pass) => {
-                    current = pass.try_run(&current, &mut self.property_set)?;
-                }
-                PassEntry::Conditional { pass, predicate } => {
-                    if predicate(&self.property_set) {
-                        current = pass.try_run(&current, &mut self.property_set)?;
-                    }
-                }
+            if let Some(pass) = entry.enabled(&self.property_set) {
+                current = Some(Self::apply(pass, circuit, current, &mut self.property_set)?);
             }
         }
-        Ok(current)
+        Ok(current.unwrap_or_else(|| circuit.clone()))
     }
 
     /// Run the same pass sequence and collect diagnostics outside benchmark runs.
@@ -172,20 +191,14 @@ impl PassManager {
         &mut self,
         circuit: &Circuit,
     ) -> crate::error::Result<(Circuit, Vec<super::report::PassDiagnostic>)> {
-        let mut current = circuit.clone();
+        let mut current = None;
         let mut diagnostics = Vec::new();
         for entry in &self.entries {
-            let pass = match entry {
-                PassEntry::Always(pass) => pass,
-                PassEntry::Conditional { pass, predicate } => {
-                    if !predicate(&self.property_set) {
-                        continue;
-                    }
-                    pass
-                }
+            let Some(pass) = entry.enabled(&self.property_set) else {
+                continue;
             };
             let started = std::time::Instant::now();
-            current = pass.try_run(&current, &mut self.property_set)?;
+            let output = Self::apply(pass, circuit, current, &mut self.property_set)?;
             let elapsed_ns = started.elapsed().as_nanos() as u64;
             diagnostics.push(super::report::PassDiagnostic {
                 elapsed_ns,
@@ -193,10 +206,11 @@ impl PassManager {
                     .property_set
                     .get::<usize>("layout_route_evaluations")
                     .copied(),
-                output: super::report::StageSnapshot::capture(pass.name(), &current),
+                output: super::report::StageSnapshot::capture(pass.name(), &output),
             });
+            current = Some(output);
         }
-        Ok((current, diagnostics))
+        Ok((current.unwrap_or_else(|| circuit.clone()), diagnostics))
     }
 
     /// Returns the number of registered entries (conditional + unconditional).
@@ -288,6 +302,77 @@ mod tests {
         });
         pm.run(&c);
         assert_eq!(pm.property_set.get::<bool>("second_ran"), Some(&true));
+    }
+
+    #[test]
+    fn fallible_paths_move_the_previous_output() {
+        struct TrackInput(&'static str);
+
+        impl Pass for TrackInput {
+            fn name(&self) -> &str {
+                self.0
+            }
+
+            fn run(&self, circuit: &Circuit, props: &mut PropertySet) -> Circuit {
+                props.insert(self.0, false);
+                circuit.clone()
+            }
+
+            fn try_run_owned(
+                &self,
+                circuit: Circuit,
+                props: &mut PropertySet,
+            ) -> crate::error::Result<Circuit> {
+                props.insert(self.0, true);
+                Ok(circuit)
+            }
+        }
+
+        let circuit = Circuit::new(1, 0);
+        for profiled in [false, true] {
+            let mut manager = PassManager::new();
+            manager.add_conditional(Box::new(TrackInput("skipped")), |_| false);
+            manager.add_pass(Box::new(TrackInput("first")));
+            manager.add_conditional(Box::new(TrackInput("second")), |properties| {
+                properties.get::<bool>("first") == Some(&false)
+            });
+            let output = if profiled {
+                let (output, diagnostics) = manager.try_run_profiled(&circuit).unwrap();
+                assert_eq!(diagnostics.len(), 2);
+                output
+            } else {
+                manager.try_run(&circuit).unwrap()
+            };
+            assert_eq!(output, circuit);
+            assert_eq!(manager.property_set.get::<bool>("first"), Some(&false));
+            assert_eq!(manager.property_set.get::<bool>("second"), Some(&true));
+            assert_eq!(manager.property_set.get::<bool>("skipped"), None);
+        }
+    }
+
+    #[test]
+    fn owned_default_preserves_fallible_pass_errors() {
+        struct Failure;
+
+        impl Pass for Failure {
+            fn name(&self) -> &str {
+                "Failure"
+            }
+            fn run(&self, _: &Circuit, _: &mut PropertySet) -> Circuit {
+                panic!("fallible pass must use try_run")
+            }
+            fn try_run(&self, _: &Circuit, _: &mut PropertySet) -> crate::error::Result<Circuit> {
+                Err(crate::error::QRustError::InvalidConfig("fixture".into()))
+            }
+        }
+
+        let mut manager = PassManager::new();
+        manager.add_pass(Box::new(MockPass));
+        manager.add_pass(Box::new(Failure));
+        assert!(matches!(
+            manager.try_run(&Circuit::new(1, 0)),
+            Err(crate::error::QRustError::InvalidConfig(_))
+        ));
     }
 
     #[test]

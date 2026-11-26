@@ -82,7 +82,8 @@ impl Circuit {
         qasm.push('\n');
 
         for op in &self.operations {
-            qasm.push_str(&op.to_qasm());
+            // The same formatter writes directly into the final String.
+            let _ = op.write_qasm(&mut qasm);
             qasm.push('\n');
         }
         qasm

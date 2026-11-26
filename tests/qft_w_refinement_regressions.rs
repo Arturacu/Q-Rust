@@ -52,6 +52,19 @@ fn evolve(circuit: &Circuit, mut state: Vec<C>) -> Vec<C> {
                     }
                 }
             }
+            GateType::RXX => {
+                let (s, c) = (params[0] / 2.0).sin_cos();
+                let mix = C::new(0.0, -s);
+                let flip = (1 << qubits[0]) | (1 << qubits[1]);
+                for low in 0..state.len() {
+                    if low & (1 << qubits[0]) == 0 {
+                        let high = low ^ flip;
+                        let (a, b) = (state[low], state[high]);
+                        state[low] = c * a + mix * b;
+                        state[high] = c * b + mix * a;
+                    }
+                }
+            }
             GateType::RZZ => {
                 for (index, value) in state.iter_mut().enumerate() {
                     let different = ((index >> qubits[0]) ^ (index >> qubits[1])) & 1;
@@ -60,6 +73,13 @@ fn evolve(circuit: &Circuit, mut state: Vec<C>) -> Vec<C> {
                     } else {
                         params[0] / 2.0
                     });
+                }
+            }
+            GateType::CU1 => {
+                for (index, value) in state.iter_mut().enumerate() {
+                    if qubits.iter().all(|q| index & (1 << q) != 0) {
+                        *value *= phase(params[0]);
+                    }
                 }
             }
             GateType::CZ => {
@@ -269,6 +289,64 @@ fn fusion(source: &Circuit) -> Circuit {
 }
 
 #[test]
+fn tree_numeric_opt_out_preserves_fourier_columns_and_balanced_local_rotations() {
+    let width = 4;
+    let mut source = Circuit::new(width, 0);
+    for target in 0..width {
+        source.add_op(gate(GateType::H, &[target], &[]));
+        for control in target + 1..width {
+            let angle = PI / (1usize << (control - target)) as f64;
+            source.add_op(gate(GateType::CU1, &[control, target], &[angle]));
+        }
+    }
+    let mut backend = Backend::new("line", width);
+    backend.set_coupling_map((1..width).flat_map(|q| [(q - 1, q), (q, q - 1)]));
+    let cfg = TranspilerConfig::builder()
+        .optimization_level(3)
+        .backend(backend.clone())
+        .target_basis(["u", "cx"])
+        .phase_tree_routing(true)
+        .phase_tree_skip_numeric_blocks(true)
+        .build();
+    let (out, report) = transpile_with_report(&source, Some(cfg)).unwrap();
+    assert!(report.phase_tree_selected);
+    let stats = report.two_qubit_block_stats.as_ref().unwrap();
+    assert!(stats.skipped_tree_numeric_blocks > 0);
+    assert_eq!(stats.synthesis_attempted, 0);
+    let identity = [0, 1, 2, 3];
+    assert_eq!(report.initial_layout.as_deref(), Some(&identity[..]));
+    assert_eq!(report.final_layout.as_deref(), Some(&identity[..]));
+    full_isometry(&source, &out, &identity, &identity);
+    let mut balanced = 0;
+    for op in &out.operations {
+        match op {
+            Operation::Gate {
+                name: GateType::CX,
+                qubits,
+                ..
+            } => {
+                assert!(backend.has_directed_edge(qubits[0], qubits[1]));
+            }
+            Operation::Gate {
+                name: GateType::U,
+                params,
+                ..
+            } if params[0].abs() <= 2e-14 => {}
+            Operation::Gate {
+                name: GateType::U,
+                params,
+                ..
+            } => {
+                assert!((params[0].abs() - PI / 2.0).abs() <= 2e-14);
+                balanced += 1;
+            }
+            _ => panic!("output outside U/CX"),
+        }
+    }
+    assert_eq!(balanced, width);
+}
+
+#[test]
 fn local_fusion_preserves_multiplication_order_with_entangled_inputs_and_disjoint_gates() {
     let mut source = Circuit::new(3, 0);
     source.operations = vec![
@@ -443,6 +521,190 @@ fn parity_recovery_is_exact_for_reversed_nonadjacent_operands_and_noncanonical_a
                 .try_run(&Circuit::new(4, 0), &mut properties)
                 .unwrap();
             assert_eq!(properties.get::<usize>("phase_gadgets_recovered"), Some(&0));
+        }
+    }
+}
+
+// Return two exactly equivalent textual encodings of the same ZZ or XX
+// rotation, with the two CX directions opposite across encodings.
+fn written_parity(pair: [usize; 2], angle: f64, z_axis: bool, z_core: bool) -> Circuit {
+    let [a, b] = pair;
+    let cx = if z_core { pair } else { [b, a] };
+    let rotation = if z_core { GateType::RZ } else { GateType::RX };
+    let mut source = Circuit::new(3, 0);
+    if z_axis != z_core {
+        source.add_op(gate(GateType::H, &[b], &[]));
+        source.add_op(gate(GateType::H, &[a], &[]));
+    }
+    source.add_op(gate(GateType::CX, &cx, &[]));
+    source.add_op(gate(GateType::H, &[1], &[]));
+    source.add_op(gate(rotation, &[b], &[angle]));
+    source.add_op(gate(GateType::CX, &cx, &[]));
+    if z_axis != z_core {
+        source.add_op(gate(GateType::H, &[a], &[]));
+        source.add_op(gate(GateType::H, &[b], &[]));
+    }
+    source
+}
+
+#[test]
+fn dual_recovery_keeps_signed_angles_and_maps_both_encodings_to_the_same_interaction() {
+    for pair in [[0, 2], [2, 0]] {
+        for angle in [-9.1, -PI, -0.0, 1e-12, 0.43, 4.0 * PI + 0.2] {
+            for z_axis in [true, false] {
+                let expected = if z_axis { GateType::RZZ } else { GateType::RXX };
+                for z_core in [true, false] {
+                    let source = written_parity(pair, angle, z_axis, z_core);
+                    let mut properties = PropertySet::new();
+                    // Historical symmetric fold-both diagnostic arm.
+                    properties.insert(
+                        "parity_recovery_policy",
+                        q_rust::transpiler::phase_gadgets::ParityRecoveryPolicy {
+                            fold_z_shells: true,
+                            ..Default::default()
+                        },
+                    );
+                    let output = RecoverPhaseGadgetsPass
+                        .try_run(&source, &mut properties)
+                        .unwrap();
+                    assert_eq!(properties.get::<usize>("phase_gadgets_recovered"), Some(&1));
+                    assert_eq!(
+                        properties.get::<usize>("phase_gadgets_recovered_z_core"),
+                        Some(&usize::from(z_core))
+                    );
+                    assert_eq!(
+                        properties.get::<usize>("phase_gadgets_recovered_x_core"),
+                        Some(&usize::from(!z_core))
+                    );
+                    assert_eq!(
+                        output.operations,
+                        [
+                            gate(expected.clone(), &pair, &[angle]),
+                            gate(GateType::H, &[1], &[])
+                        ]
+                    );
+                    let Operation::Gate { params, .. } = &output.operations[0] else {
+                        unreachable!()
+                    };
+                    assert_eq!(params[0].to_bits(), angle.to_bits());
+                    equivalent(&source, &output, 1e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dual_recovery_respects_core_fences_incomplete_shells_and_single_use_of_hadamards() {
+    let cx = gate(GateType::CX, &[2, 0], &[]);
+    let rx = gate(GateType::RX, &[2], &[0.37]);
+    let h0 = gate(GateType::H, &[0], &[]);
+    let h2 = gate(GateType::H, &[2], &[]);
+    let fence = Operation::Barrier { qubits: vec![1] };
+    for ops in [
+        vec![cx.clone(), gate(GateType::RX, &[0], &[0.37]), cx.clone()],
+        vec![cx.clone(), rx.clone(), gate(GateType::CX, &[0, 2], &[])],
+        vec![cx.clone(), rx.clone(), gate(GateType::CX, &[2, 1], &[])],
+        vec![cx.clone(), h0.clone(), rx.clone(), cx.clone()],
+        vec![cx.clone(), rx.clone(), h2.clone(), cx.clone()],
+        vec![cx.clone(), rx.clone(), fence.clone(), cx.clone()],
+    ] {
+        let mut source = Circuit::new(3, 0);
+        source.operations = ops;
+        let mut properties = PropertySet::new();
+        let out = RecoverPhaseGadgetsPass
+            .try_run(&source, &mut properties)
+            .unwrap();
+        assert_eq!(out.operations, source.operations);
+        assert_eq!(properties.get::<usize>("phase_gadgets_recovered"), Some(&0));
+    }
+    let core = [cx.clone(), rx.clone(), cx.clone()];
+    // Missing H on one input, and a global fence across a complete shell.
+    for before in [vec![h0.clone()], vec![h0.clone(), h2.clone(), fence]] {
+        let mut source = Circuit::new(3, 0);
+        source.operations.extend(before.clone());
+        source.operations.extend(core.clone());
+        source.operations.extend([h0.clone(), h2.clone()]);
+        let out = RecoverPhaseGadgetsPass
+            .try_run(&source, &mut PropertySet::new())
+            .unwrap();
+        let mut expected = before;
+        expected.extend([
+            gate(GateType::RXX, &[0, 2], &[0.37]),
+            h0.clone(),
+            h2.clone(),
+        ]);
+        assert_eq!(out.operations, expected);
+        equivalent(&source, &out, 1e-12);
+    }
+    // Only the first core may own the shared H pair between these cores.
+    let mut source = Circuit::new(3, 0);
+    let hs = [h0, h2];
+    for _ in 0..2 {
+        source.operations.extend(hs.clone());
+        source.operations.extend(core.clone());
+    }
+    source.operations.extend(hs.clone());
+    let out = RecoverPhaseGadgetsPass
+        .try_run(&source, &mut PropertySet::new())
+        .unwrap();
+    let expected = vec![
+        gate(GateType::RZZ, &[0, 2], &[0.37]),
+        gate(GateType::RXX, &[0, 2], &[0.37]),
+        hs[0].clone(),
+        hs[1].clone(),
+    ];
+    assert_eq!(out.operations, expected);
+    equivalent(&source, &out, 1e-12);
+}
+
+#[test]
+fn dual_recovery_end_to_end_preserves_arbitrary_inputs_with_both_reported_layouts() {
+    for z_axis in [false, true] {
+        for z_core in [false, true] {
+            let mut source = written_parity([2, 0], -0.5164, z_axis, z_core);
+            source
+                .operations
+                .insert(0, gate(GateType::CX, &[1, 0], &[]));
+            source.add_op(gate(GateType::CX, &[1, 2], &[]));
+            source.add_op(gate(GateType::RZ, &[2], &[0.361]));
+            for enabled in [false, true] {
+                let mut backend = Backend::new("one_way", 3);
+                backend.set_coupling_map([(1, 0), (2, 1)]);
+                let (output, report) =
+                    transpile_with_report(&source, Some(config(backend, enabled, true, true)))
+                        .unwrap();
+                assert_eq!(report.phase_gadgets_recovered, enabled.then_some(1));
+                assert_eq!(
+                    report.phase_gadgets_recovered_z_core,
+                    enabled.then_some(usize::from(z_core))
+                );
+                assert_eq!(
+                    report.phase_gadgets_recovered_x_core,
+                    enabled.then_some(usize::from(!z_core))
+                );
+                for op in &output.operations {
+                    match op {
+                        Operation::Gate {
+                            name: GateType::CX,
+                            qubits,
+                            ..
+                        } => assert!([[1, 0], [2, 1]]
+                            .iter()
+                            .any(|pair| pair.as_slice() == qubits.as_slice())),
+                        Operation::Gate {
+                            name: GateType::U, ..
+                        } => {}
+                        other => panic!("outside target basis: {other:?}"),
+                    }
+                }
+                full_isometry(
+                    &source,
+                    &output,
+                    report.initial_layout.as_ref().unwrap(),
+                    report.final_layout.as_ref().unwrap(),
+                );
+            }
         }
     }
 }

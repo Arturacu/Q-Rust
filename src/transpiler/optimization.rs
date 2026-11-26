@@ -7,8 +7,8 @@ use crate::transpiler::pass::Pass;
 use crate::transpiler::property_set::PropertySet;
 use crate::transpiler::synthesis::zyz::{u_to_matrix, zyz_decomposition};
 use petgraph::graph::NodeIndex;
-use petgraph::visit::EdgeRef;
-use std::collections::HashMap;
+use petgraph::visit::{EdgeRef, IntoEdgeReferences};
+use std::collections::{BTreeSet, HashMap};
 
 /// Returns true iff `op` is a barrier (passes should not reorder across these).
 #[inline]
@@ -35,71 +35,86 @@ impl Pass for GateFusionPass {
     }
 }
 
+fn single_wire_u(node: &DAGNode) -> Option<(&Operation, usize, &[f64])> {
+    let DAGNode::Op(
+        op @ Operation::Gate {
+            name: GateType::U,
+            qubits,
+            params,
+        },
+    ) = node
+    else {
+        return None;
+    };
+    let &[wire] = qubits.as_slice() else {
+        return None;
+    };
+    Some((op, wire, params))
+}
+
+fn fused_u(wire: usize, first: &[f64], second: &[f64]) -> Operation {
+    let m = u_to_matrix(first[0], first[1], first[2]);
+    let n = u_to_matrix(second[0], second[1], second[2]);
+    let c00 = n[0][0] * m[0][0] + n[0][1] * m[1][0];
+    let c01 = n[0][0] * m[0][1] + n[0][1] * m[1][1];
+    let c10 = n[1][0] * m[0][0] + n[1][1] * m[1][0];
+    let c11 = n[1][0] * m[0][1] + n[1][1] * m[1][1];
+    let (theta, phi, lambda, _) = zyz_decomposition([[c00, c01], [c10, c11]]);
+    Operation::Gate {
+        name: GateType::U,
+        qubits: vec![wire],
+        params: vec![theta, phi, lambda],
+    }
+}
+
 fn fuse_segment(circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
     let mut dag = DAGCircuit::from(circuit);
-    let mut progress = true;
+    // Two single-wire U nodes connected by a dependency edge share that wire.
+    let mut candidates: BTreeSet<_> = dag
+        .graph
+        .edge_references()
+        .filter(|e| {
+            single_wire_u(&dag.graph[e.source()]).is_some()
+                && single_wire_u(&dag.graph[e.target()]).is_some()
+        })
+        .map(|e| e.id())
+        .collect();
 
-    while progress {
-        progress = false;
-        let edge_indices: Vec<_> = dag.graph.edge_indices().collect();
-
-        for &edge in &edge_indices {
-            if dag.graph.edge_weight(edge).is_none() {
-                continue;
-            }
-            let Some((src, dst)) = dag.graph.edge_endpoints(edge) else {
-                continue;
-            };
-
-            let src_u = match &dag.graph[src] {
-                DAGNode::Op(Operation::Gate {
-                    name: GateType::U,
-                    qubits,
-                    params,
-                }) if qubits.len() == 1 => Some((qubits[0], params.clone())),
-                _ => None,
-            };
-            let dst_u = match &dag.graph[dst] {
-                DAGNode::Op(Operation::Gate {
-                    name: GateType::U,
-                    qubits,
-                    params,
-                }) if qubits.len() == 1 => Some((qubits[0], params.clone())),
-                _ => None,
-            };
-
-            if let (Some((sq, sp)), Some((dq, dp))) = (src_u, dst_u) {
-                if sq == dq {
-                    let m = u_to_matrix(sp[0], sp[1], sp[2]);
-                    let n = u_to_matrix(dp[0], dp[1], dp[2]);
-                    let c00 = n[0][0] * m[0][0] + n[0][1] * m[1][0];
-                    let c01 = n[0][0] * m[0][1] + n[0][1] * m[1][1];
-                    let c10 = n[1][0] * m[0][0] + n[1][1] * m[1][0];
-                    let c11 = n[1][0] * m[0][1] + n[1][1] * m[1][1];
-                    let c_matrix = [[c00, c01], [c10, c11]];
-                    let (theta, phi, lambda, _) = zyz_decomposition(c_matrix);
-
-                    let replacement = Operation::Gate {
-                        name: GateType::U,
-                        qubits: vec![sq],
-                        params: vec![theta, phi, lambda],
-                    };
-                    let (DAGNode::Op(first), DAGNode::Op(second)) =
-                        (&dag.graph[src], &dag.graph[dst])
-                    else {
-                        unreachable!()
-                    };
-                    if !accept_rewrite(properties, &[first, second], Some(&replacement)) {
-                        continue;
-                    }
-                    dag.graph[src] = DAGNode::Op(replacement);
-                    dag.remove_node(dst);
-                    progress = true;
-                    break;
-                }
-            }
+    // The first accepted edge in graph-index order determines both floating-point
+    // grouping and the shared error budget. Reconsider earlier rejections after
+    // each merge, since an endpoint's parameters may have changed.
+    while let Some((edge, src, dst, replacement)) = candidates.iter().find_map(|&edge| {
+        let (src, dst) = dag.graph.edge_endpoints(edge)?;
+        let (first, wire, a) = single_wire_u(&dag.graph[src])?;
+        let (second, _, b) = single_wire_u(&dag.graph[dst])?;
+        let replacement = fused_u(wire, a, b);
+        accept_rewrite(properties, &[first, second], Some(&replacement)).then_some((
+            edge,
+            src,
+            dst,
+            replacement,
+        ))
+    }) {
+        // Remove both old edge IDs before StableGraph recycles one for the bypass.
+        candidates.remove(&edge);
+        let outgoing = dag
+            .graph
+            .edges(dst)
+            .next()
+            .expect("U gate has an output wire");
+        candidates.remove(&outgoing.id());
+        dag.graph[src] = DAGNode::Op(replacement);
+        dag.remove_node(dst);
+        let bypass = dag
+            .graph
+            .edges(src)
+            .next()
+            .expect("U gate has an output wire");
+        if single_wire_u(&dag.graph[bypass.target()]).is_some() {
+            candidates.insert(bypass.id());
         }
     }
+
     Circuit::from(&dag)
 }
 
@@ -625,89 +640,97 @@ impl Pass for RotationMergePass {
 
 fn rotation_merge_segment(circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
     let mut dag = DAGCircuit::from(circuit);
-    let mut progress = true;
-    while progress {
-        progress = false;
-        let edge_indices: Vec<_> = dag.graph.edge_indices().collect();
-        for &edge in &edge_indices {
-            if dag.graph.edge_weight(edge).is_none() {
-                continue;
-            }
-            let Some((src, dst)) = dag.graph.edge_endpoints(edge) else {
-                continue;
-            };
-            let src_info = match &dag.graph[src] {
-                DAGNode::Op(Operation::Gate {
-                    name,
-                    qubits,
-                    params,
-                }) if matches!(name, GateType::RX | GateType::RY | GateType::RZ)
-                    && qubits.len() == 1 =>
-                {
-                    Some((name.clone(), qubits.clone(), params.clone()))
-                }
-                DAGNode::Op(Operation::Gate {
-                    name,
-                    qubits,
-                    params,
-                }) if matches!(name, GateType::CRX | GateType::CRY | GateType::CRZ)
-                    && qubits.len() == 2 =>
-                {
-                    Some((name.clone(), qubits.clone(), params.clone()))
-                }
-                _ => None,
-            };
-            let dst_info = match &dag.graph[dst] {
-                DAGNode::Op(Operation::Gate {
-                    name,
-                    qubits,
-                    params,
-                }) if matches!(name, GateType::RX | GateType::RY | GateType::RZ)
-                    && qubits.len() == 1 =>
-                {
-                    Some((name.clone(), qubits.clone(), params.clone()))
-                }
-                DAGNode::Op(Operation::Gate {
-                    name,
-                    qubits,
-                    params,
-                }) if matches!(name, GateType::CRX | GateType::CRY | GateType::CRZ)
-                    && qubits.len() == 2 =>
-                {
-                    Some((name.clone(), qubits.clone(), params.clone()))
-                }
-                _ => None,
-            };
-            if let (Some((sn, sq, sp)), Some((dn, dq, dp))) = (src_info, dst_info) {
-                // A direct DAG edge on one operand is insufficient for a
-                // controlled rotation: another operand may have an intervening
-                // noncommuting gate. Require adjacency on every affected wire.
-                if sq == dq && sn == dn && is_strictly_adjacent(&dag, src, dst, &sq) {
-                    let new_theta = sp[0] + dp[0];
-                    let replacement = Operation::Gate {
-                        name: sn,
-                        qubits: sq,
-                        params: vec![new_theta],
-                    };
-                    let (DAGNode::Op(first), DAGNode::Op(second)) =
-                        (&dag.graph[src], &dag.graph[dst])
-                    else {
-                        unreachable!()
-                    };
-                    if !new_theta.is_finite()
-                        || !accept_rewrite(properties, &[first, second], Some(&replacement))
-                    {
-                        continue;
-                    }
-                    dag.graph[src] = DAGNode::Op(replacement);
-                    dag.remove_node(dst);
-                    progress = true;
-                    break;
-                }
+    let mut candidates: BTreeSet<_> = dag
+        .graph
+        .edge_references()
+        .filter(|edge| mergeable_rotations(&dag, edge.source(), edge.target()))
+        .map(|edge| edge.id())
+        .collect();
+
+    // Keep both parallel edges for a controlled rotation. Starting at the
+    // lowest surviving edge after every rewrite preserves arithmetic grouping
+    // and repeats rejected numerical checks in their original order.
+    while let Some((src, dst, replacement)) = candidates.iter().find_map(|&edge| {
+        let (src, dst) = dag.graph.edge_endpoints(edge)?;
+        checked_rotation_merge(&dag, src, dst, properties)
+            .map(|replacement| (src, dst, replacement))
+    }) {
+        for edge in dag
+            .graph
+            .edges_directed(dst, petgraph::Direction::Incoming)
+            .chain(dag.graph.edges(dst))
+        {
+            candidates.remove(&edge.id());
+        }
+        dag.graph[src] = DAGNode::Op(replacement);
+        dag.remove_node(dst);
+
+        // Both gates were consecutive on the same operands. Every bypass
+        // therefore starts at src. Refresh all its outgoing edges in case an
+        // existing parallel edge now satisfies the all-wire test.
+        for edge in dag.graph.edges(src) {
+            if mergeable_rotations(&dag, src, edge.target()) {
+                candidates.insert(edge.id());
             }
         }
     }
     Circuit::from(&dag)
+}
+
+fn mergeable_rotations(dag: &DAGCircuit, src: NodeIndex, dst: NodeIndex) -> bool {
+    let (
+        DAGNode::Op(Operation::Gate { name, qubits, .. }),
+        DAGNode::Op(Operation::Gate {
+            name: next_name,
+            qubits: next_wires,
+            ..
+        }),
+    ) = (&dag.graph[src], &dag.graph[dst])
+    else {
+        return false;
+    };
+    let arity = match name {
+        GateType::RX | GateType::RY | GateType::RZ => 1,
+        GateType::CRX | GateType::CRY | GateType::CRZ => 2,
+        _ => return false,
+    };
+    // A controlled rotation may have an edge on one operand while its
+    // other operand has an intervening, noncommuting operation.
+    name == next_name
+        && qubits == next_wires
+        && qubits.len() == arity
+        && is_strictly_adjacent(dag, src, dst, qubits)
+}
+
+fn checked_rotation_merge(
+    dag: &DAGCircuit,
+    src: NodeIndex,
+    dst: NodeIndex,
+    properties: &mut PropertySet,
+) -> Option<Operation> {
+    let (
+        DAGNode::Op(
+            first @ Operation::Gate {
+                name,
+                qubits,
+                params,
+            },
+        ),
+        DAGNode::Op(second @ Operation::Gate { params: next, .. }),
+    ) = (&dag.graph[src], &dag.graph[dst])
+    else {
+        return None;
+    };
+    let theta = params[0] + next[0];
+    if !theta.is_finite() {
+        return None;
+    }
+    let replacement = Operation::Gate {
+        name: name.clone(),
+        qubits: qubits.clone(),
+        params: vec![theta],
+    };
+    accept_rewrite(properties, &[first, second], Some(&replacement)).then_some(replacement)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -808,46 +831,52 @@ impl Pass for InverseCancellationPass {
 
 fn inverse_cancel_segment(circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
     let mut dag = DAGCircuit::from(circuit);
-    let mut progress = true;
-    while progress {
-        progress = false;
-        let edges: Vec<_> = dag.graph.edge_indices().collect();
-        for &edge in &edges {
-            if dag.graph.edge_weight(edge).is_none() {
-                continue;
+    let mut candidates: BTreeSet<_> = dag
+        .graph
+        .edge_references()
+        .filter(|e| is_inverse_candidate(&dag, e.source(), e.target()))
+        .map(|e| e.id())
+        .collect();
+
+    // Retain each parallel edge and restart in edge-index order. A failed
+    // numerical test is observable in the ledger on each visit.
+    while let Some((src, dst)) = candidates.iter().find_map(|&edge| {
+        let (src, dst) = dag.graph.edge_endpoints(edge)?;
+        let (DAGNode::Op(first), DAGNode::Op(second)) = (&dag.graph[src], &dag.graph[dst]) else {
+            return None;
+        };
+        if matches!(first, Operation::Gate { params, .. } if !params.is_empty())
+            && !accept_rewrite(properties, &[first, second], None)
+        {
+            return None;
+        }
+        Some((src, dst))
+    }) {
+        // Both gates touch the same wires and are adjacent on all of them.
+        // Every bypass therefore starts at an incoming neighbor of src.
+        let predecessors: Vec<_> = dag
+            .graph
+            .neighbors_directed(src, petgraph::Direction::Incoming)
+            .collect();
+        // Remove obsolete IDs before StableGraph recycles them for bypasses.
+        for node in [src, dst] {
+            for edge in dag
+                .graph
+                .edges_directed(node, petgraph::Direction::Incoming)
+                .chain(dag.graph.edges(node))
+            {
+                candidates.remove(&edge.id());
             }
-            let Some((src, dst)) = dag.graph.edge_endpoints(edge) else {
-                continue;
-            };
-            let Some(src_op) = (if let DAGNode::Op(op) = &dag.graph[src] {
-                Some(op.clone())
-            } else {
-                None
-            }) else {
-                continue;
-            };
-            let Some(dst_op) = (if let DAGNode::Op(op) = &dag.graph[dst] {
-                Some(op.clone())
-            } else {
-                None
-            }) else {
-                continue;
-            };
-            if are_inverses(&src_op, &dst_op) {
-                let shared = get_shared_qubits(&src_op, &dst_op);
-                if is_strictly_adjacent(&dag, src, dst, &shared) {
-                    // Named inverse identities are structural. Floating-point
-                    // angle sums, including exact-looking multiples of pi,
-                    // must also agree with the unreduced source operators.
-                    if matches!(&src_op, Operation::Gate { params, .. } if !params.is_empty())
-                        && !accept_rewrite(properties, &[&src_op, &dst_op], None)
-                    {
-                        continue;
-                    }
-                    dag.remove_node(src);
-                    dag.remove_node(dst);
-                    progress = true;
-                    break;
+        }
+        dag.remove_node(src);
+        dag.remove_node(dst);
+
+        // Check all outgoing edges here. A fresh bypass may make an *older*
+        // parallel edge strictly adjacent on its last outstanding operand.
+        for pred in predecessors {
+            for edge in dag.graph.edges(pred) {
+                if is_inverse_candidate(&dag, pred, edge.target()) {
+                    candidates.insert(edge.id());
                 }
             }
         }
@@ -855,13 +884,12 @@ fn inverse_cancel_segment(circuit: &Circuit, properties: &mut PropertySet) -> Ci
     Circuit::from(&dag)
 }
 
-fn get_shared_qubits(op1: &Operation, op2: &Operation) -> Vec<usize> {
-    match (op1, op2) {
-        (Operation::Gate { qubits: a, .. }, Operation::Gate { qubits: b, .. }) => {
-            a.iter().filter(|q| b.contains(q)).cloned().collect()
-        }
-        _ => Vec::new(),
-    }
+fn is_inverse_candidate(dag: &DAGCircuit, src: NodeIndex, dst: NodeIndex) -> bool {
+    let (DAGNode::Op(first), DAGNode::Op(second)) = (&dag.graph[src], &dag.graph[dst]) else {
+        return false;
+    };
+    // are_inverses requires identical ordered operands.
+    are_inverses(first, second) && is_strictly_adjacent(dag, src, dst, first.qubits())
 }
 
 fn is_strictly_adjacent(
@@ -1015,9 +1043,15 @@ impl Pass for OrientSwapDecompositionPass {
     }
 }
 
-/// Extract a logical terminal permutation before the router pays to realize it.
-/// The existing elision pass records inverse permutation `p[l]`; after routing,
-/// output logical wire `l` is read at the routed location of `p[l]`.
+/// Absorb logical SWAPs by relabeling subsequent gates before routing.
+///
+/// `p[l]` is the virtual wire carrying the state at source wire `l`. A SWAP
+/// exchanges two entries of `p`; subsequent operands are replaced by `p[q]`.
+/// This is exact for arbitrary inputs, including noncommuting suffix gates.
+/// After routing, output logical wire `l` is read at the routed location of
+/// `p[l]`. Barriers keep their position and have their operands relabeled too.
+/// The public pipeline separates terminal readout before invoking this pass;
+/// direct calls with nonunitary/conditional operations are left unchanged.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractOutputPermutationPass;
 
@@ -1026,11 +1060,102 @@ impl Pass for ExtractOutputPermutationPass {
         "ExtractOutputPermutationPass"
     }
     fn run(&self, circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
+        self.extract(circuit.clone(), properties)
+    }
+
+    fn try_run_owned(
+        &self,
+        circuit: Circuit,
+        properties: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        Ok(self.extract(circuit, properties))
+    }
+}
+
+impl ExtractOutputPermutationPass {
+    fn extract(&self, mut circuit: Circuit, properties: &mut PropertySet) -> Circuit {
         properties.remove::<Vec<usize>>("logical_output_permutation");
-        let mut temporary = PropertySet::new();
-        let output = TrailingSwapElisionPass.run(circuit, &mut temporary);
-        if let Some(permutation) = temporary.get::<Vec<usize>>("final_layout") {
-            properties.insert("logical_output_permutation", permutation.clone());
+        if crate::transpiler::validate_circuit_structure(&circuit).is_err()
+            || circuit
+                .operations
+                .iter()
+                .any(|op| !matches!(op, Operation::Gate { .. } | Operation::Barrier { .. }))
+        {
+            return circuit;
+        }
+        let mut permutation: Vec<usize> = (0..circuit.num_qubits).collect();
+        let mut absorbed = false;
+        circuit.operations.retain_mut(|op| {
+            match op {
+                Operation::Gate {
+                    name: GateType::SWAP,
+                    qubits,
+                    ..
+                } => {
+                    permutation.swap(qubits[0], qubits[1]);
+                    absorbed = true;
+                    return false;
+                }
+                Operation::Gate { qubits, .. } | Operation::Barrier { qubits } => {
+                    for q in qubits {
+                        *q = permutation[*q];
+                    }
+                }
+                _ => unreachable!("nonunitary operations were excluded above"),
+            }
+            true
+        });
+        if absorbed {
+            properties.insert("logical_output_permutation", permutation);
+        }
+        circuit
+    }
+}
+
+/// Absorb newly introduced SWAPs after an earlier extraction, preserving its
+/// output-wire contract. If the old logical output `l` is on wire `p1[l]`,
+/// and this extraction moves wire `q` to `p2[q]`, the composed map is `p2[p1[l]]`.
+#[derive(Debug, Clone, Copy)]
+pub struct ComposeOutputPermutationPass;
+
+impl Pass for ComposeOutputPermutationPass {
+    fn name(&self) -> &str {
+        "ComposeOutputPermutationPass"
+    }
+    fn run(&self, circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
+        self.compose(circuit.clone(), properties)
+    }
+
+    fn try_run_owned(
+        &self,
+        circuit: Circuit,
+        properties: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        Ok(self.compose(circuit, properties))
+    }
+}
+
+impl ComposeOutputPermutationPass {
+    fn compose(&self, circuit: Circuit, properties: &mut PropertySet) -> Circuit {
+        if let Some(previous) = properties.get::<Vec<usize>>("logical_output_permutation") {
+            // Fail closed for malformed metadata before consuming the circuit.
+            let mut sorted = previous.clone();
+            sorted.sort_unstable();
+            if sorted.iter().copied().ne(0..circuit.num_qubits) {
+                return circuit;
+            }
+        }
+        let mut fresh = PropertySet::new();
+        let output = ExtractOutputPermutationPass.extract(circuit, &mut fresh);
+        if let Some(next) = fresh.remove::<Vec<usize>>("logical_output_permutation") {
+            let composed = if let Some(previous) =
+                properties.get::<Vec<usize>>("logical_output_permutation")
+            {
+                previous.iter().map(|&q| next[q]).collect()
+            } else {
+                *next
+            };
+            properties.insert("logical_output_permutation", composed);
         }
         output
     }
@@ -1045,6 +1170,22 @@ impl Pass for ApplyOutputPermutationPass {
         "ApplyOutputPermutationPass"
     }
     fn run(&self, circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
+        self.apply(properties);
+        circuit.clone()
+    }
+
+    fn try_run_owned(
+        &self,
+        circuit: Circuit,
+        properties: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        self.apply(properties);
+        Ok(circuit)
+    }
+}
+
+impl ApplyOutputPermutationPass {
+    fn apply(&self, properties: &mut PropertySet) {
         if let (Some(permutation), Some(layout)) = (
             properties.remove::<Vec<usize>>("logical_output_permutation"),
             properties.get::<Vec<usize>>("final_layout"),
@@ -1052,7 +1193,6 @@ impl Pass for ApplyOutputPermutationPass {
             let composed: Vec<usize> = permutation.iter().map(|&q| layout[q]).collect();
             properties.insert("final_layout", composed);
         }
-        circuit.clone()
     }
 }
 
@@ -1083,6 +1223,20 @@ impl Pass for TrailingSwapElisionPass {
         circuit: &Circuit,
         property_set: &mut crate::transpiler::property_set::PropertySet,
     ) -> Circuit {
+        self.elide(circuit.clone(), property_set)
+    }
+
+    fn try_run_owned(
+        &self,
+        circuit: Circuit,
+        property_set: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        Ok(self.elide(circuit, property_set))
+    }
+}
+
+impl TrailingSwapElisionPass {
+    fn elide(&self, mut circuit: Circuit, property_set: &mut PropertySet) -> Circuit {
         let n = circuit.num_qubits;
         let ops = &circuit.operations;
         // Mark trailing-elidable SWAPs: both qubits untouched by any later op.
@@ -1115,7 +1269,7 @@ impl Pass for TrailingSwapElisionPass {
             }
         }
         if !elide.iter().any(|&e| e) {
-            return circuit.clone();
+            return circuit;
         }
 
         // Net permutation of the elided swap network (circuit order):
@@ -1147,14 +1301,11 @@ impl Pass for TrailingSwapElisionPass {
         let new_fl: Vec<usize> = full_fl.iter().map(|&p| inv_pos[p]).collect();
         property_set.insert("final_layout", new_fl);
 
-        let mut out = Circuit::new(n, circuit.num_cbits);
-        out.custom_gates = circuit.custom_gates.clone();
-        for (i, op) in ops.iter().enumerate() {
-            if !elide[i] {
-                out.add_op(op.clone());
-            }
-        }
-        out
+        let mut decisions = elide.into_iter();
+        circuit
+            .operations
+            .retain(|_| !decisions.next().expect("one decision per operation"));
+        circuit
     }
 }
 
@@ -1168,6 +1319,188 @@ mod tests {
             name,
             qubits,
             params: vec![],
+        }
+    }
+
+    #[test]
+    fn rotation_index_matches_full_scan_and_numerical_ledger() {
+        use crate::transpiler::numerical_policy::{
+            snapshot, NumericalBudget, CIRCUIT_ERROR_ALLOWANCE,
+        };
+
+        // Use the same local gate checks but the original edge traversal.
+        fn full_scan(circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
+            let mut dag = DAGCircuit::from(circuit);
+            loop {
+                let next = dag.graph.edge_indices().find_map(|edge| {
+                    let (src, dst) = dag.graph.edge_endpoints(edge)?;
+                    if !mergeable_rotations(&dag, src, dst) {
+                        return None;
+                    }
+                    checked_rotation_merge(&dag, src, dst, properties)
+                        .map(|replacement| (src, dst, replacement))
+                });
+                let Some((src, dst, replacement)) = next else {
+                    break;
+                };
+                dag.graph[src] = DAGNode::Op(replacement);
+                dag.remove_node(dst);
+            }
+            Circuit::from(&dag)
+        }
+
+        let rotation = |name, wires: &[usize], theta| Operation::Gate {
+            name,
+            qubits: wires.to_vec(),
+            params: vec![theta],
+        };
+        let mut circuit = Circuit::new(5, 1);
+        for op in [
+            rotation(GateType::CRZ, &[0, 1], 0.11),
+            rotation(GateType::RX, &[2], 0.17),
+            rotation(GateType::CRZ, &[0, 1], 0.53),
+            rotation(GateType::RX, &[2], -0.29),
+            rotation(GateType::CRZ, &[0, 1], -0.23),
+            rotation(GateType::RX, &[2], 0.61),
+            rotation(GateType::CRZ, &[1, 0], 0.37),
+            gate(GateType::H, vec![1]),
+            rotation(GateType::CRZ, &[1, 0], 0.43),
+            rotation(GateType::RY, &[3], f64::MAX),
+            rotation(GateType::RY, &[3], f64::MAX),
+            rotation(GateType::CRY, &[4, 3], 0.31),
+            Operation::Reset { qubit: 3 },
+            rotation(GateType::CRY, &[4, 3], 0.71),
+            Operation::Measure { qubit: 4, cbit: 0 },
+            rotation(GateType::CRY, &[4, 3], 0.47),
+            Operation::Barrier { qubits: vec![3, 4] },
+            rotation(GateType::CRY, &[4, 3], 0.83),
+            rotation(GateType::CRY, &[4, 3], -0.57),
+        ] {
+            circuit.add_op(op);
+        }
+
+        for charged_error in [0.0, CIRCUIT_ERROR_ALLOWANCE] {
+            let mut old = PropertySet::new();
+            let mut new = PropertySet::new();
+            for properties in [&mut old, &mut new] {
+                properties.insert(
+                    "numerical_budget",
+                    NumericalBudget {
+                        charged_error,
+                        ..Default::default()
+                    },
+                );
+            }
+            let expected = run_in_segments(&circuit, |segment| full_scan(segment, &mut old));
+            let actual = RotationMergePass.run(&circuit, &mut new);
+            assert_eq!(actual, expected);
+            assert_eq!(snapshot(&new), snapshot(&old));
+            if charged_error == 0.0 {
+                assert_eq!(snapshot(&new).accepted, 5);
+            } else {
+                // Six controlled-rotation edges and two single-wire edges
+                // reach the numerical check even with an exhausted budget.
+                assert_eq!(snapshot(&new).rejected, 8);
+            }
+        }
+    }
+
+    // Reference traversal from before inverse candidates were indexed.
+    fn inverse_by_full_scan(circuit: &Circuit, properties: &mut PropertySet) -> Circuit {
+        let mut dag = DAGCircuit::from(circuit);
+        loop {
+            let pair = dag.graph.edge_indices().find_map(|edge| {
+                let (src, dst) = dag.graph.edge_endpoints(edge)?;
+                let (DAGNode::Op(a), DAGNode::Op(b)) = (&dag.graph[src], &dag.graph[dst]) else {
+                    return None;
+                };
+                if !are_inverses(a, b) {
+                    return None;
+                }
+                let shared: Vec<_> = a
+                    .qubits()
+                    .iter()
+                    .copied()
+                    .filter(|q| b.qubits().contains(q))
+                    .collect();
+                if !is_strictly_adjacent(&dag, src, dst, &shared) {
+                    return None;
+                }
+                if matches!(a, Operation::Gate { params, .. } if !params.is_empty())
+                    && !accept_rewrite(properties, &[a, b], None)
+                {
+                    return None;
+                }
+                Some((src, dst))
+            });
+            let Some((src, dst)) = pair else { break };
+            dag.remove_node(src);
+            dag.remove_node(dst);
+        }
+        Circuit::from(&dag)
+    }
+
+    #[test]
+    fn inverse_index_matches_scan_with_recycled_edges_fences_and_repeated_rejections() {
+        use crate::transpiler::numerical_policy::{
+            snapshot, NumericalBudget, CIRCUIT_ERROR_ALLOWANCE,
+        };
+        let mut circuit = Circuit::new(5, 1);
+        for theta in [0.375, -0.375] {
+            circuit.add_op(Operation::Gate {
+                name: GateType::CRZ,
+                qubits: vec![3, 4],
+                params: vec![theta],
+            });
+        }
+        // Removing H/H enables CX/CX on a second wire. Only after removing
+        // those can CCX/CCX be cancelled on all three wires.
+        for (name, wires) in [
+            (GateType::CCX, vec![0, 1, 2]),
+            (GateType::CX, vec![0, 1]),
+            (GateType::H, vec![1]),
+            (GateType::H, vec![1]),
+            (GateType::CX, vec![0, 1]),
+            (GateType::CCX, vec![0, 1, 2]),
+            (GateType::X, vec![1]),
+            (GateType::X, vec![1]),
+            (GateType::X, vec![1]),
+        ] {
+            circuit.add_op(gate(name, wires));
+        }
+        circuit.add_op(Operation::Barrier { qubits: vec![1] });
+        circuit.add_op(gate(GateType::X, vec![1]));
+        circuit.add_op(gate(GateType::CX, vec![0, 2]));
+        circuit.add_op(Operation::Measure { qubit: 2, cbit: 0 });
+        circuit.add_op(gate(GateType::CX, vec![0, 2]));
+        circuit.add_op(gate(GateType::H, vec![4]));
+        circuit.add_op(Operation::Reset { qubit: 4 });
+        circuit.add_op(gate(GateType::H, vec![4]));
+
+        for charged_error in [0.0, CIRCUIT_ERROR_ALLOWANCE] {
+            let mut old = PropertySet::new();
+            let mut new = PropertySet::new();
+            for p in [&mut old, &mut new] {
+                p.insert(
+                    "numerical_budget",
+                    NumericalBudget {
+                        charged_error,
+                        ..Default::default()
+                    },
+                );
+            }
+            let expected = run_in_segments(&circuit, |seg| inverse_by_full_scan(seg, &mut old));
+            let actual = InverseCancellationPass.run(&circuit, &mut new);
+            assert_eq!(actual, expected);
+            assert_eq!(snapshot(&old), snapshot(&new));
+            assert_eq!(
+                actual.operations.len(),
+                if charged_error == 0.0 { 9 } else { 11 }
+            );
+            if charged_error > 0.0 {
+                // Two parallel CRZ edges are revisited after structural cancellations.
+                assert!(snapshot(&new).rejected > 2);
+            }
         }
     }
 

@@ -51,9 +51,143 @@ pub struct PassDiagnostic {
     pub output: StageSnapshot,
 }
 
+/// Final-output protection for Clifford rewrites before or after routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliffordRetentionStats {
+    /// Costs are [two-qubit gates, total depth, two-qubit depth] after all
+    /// lowering, direction repair and terminal readout restoration.
+    /// This is the winner of the original routing portfolio, which can itself
+    /// retain an unrewritten local routing candidate.
+    pub rewritten_output_cost: [usize; 3],
+    pub retained_output_cost: Option<[usize; 3]>,
+    pub selected_output_cost: [usize; 3],
+    pub selected_retained_input: bool,
+    /// An unavailable optional continuation cannot certify nonregression.
+    pub retained_compilation_failed: bool,
+    /// Exact rewrites from the original portfolio winner, or the first changed
+    /// candidate if the winner had none. Includes work later discarded.
+    pub attempted_simplification: super::clifford_simplification::CliffordSimplificationStats,
+}
+
+/// Raw routing diagnostics before local fusion and common-basis lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseTreeDepthChoice {
+    pub changed: bool,
+    pub root: usize,
+    pub two_qubit_depth: usize,
+}
+
+/// One analytic controlled-phase fanout, captured only for an independent replay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaseStarStep {
+    pub source_start: usize,
+    pub source_end: usize,
+    pub output_start: usize,
+    pub output_end: usize,
+    pub pivot: usize,
+    pub halves: Vec<(usize, f64)>,
+    pub tree: Vec<(usize, usize)>,
+}
+
+/// Exact phase-estimation route before generic native lowering. The maps of
+/// the physical route are equal; lowering composes the source permutation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaseStarWitness {
+    pub recovered_qasm: String,
+    pub prepared_qasm: String,
+    pub ordered_qasm: String,
+    pub placed_qasm: String,
+    pub initial_layout: Vec<usize>,
+    pub final_layout_before_permutation: Vec<usize>,
+    pub routed_qasm: String,
+    pub target: usize,
+    pub logical_output_permutation: Vec<usize>,
+    pub steps: Vec<PhaseStarStep>,
+}
+
+/// Optional replay evidence for a matching route before common-basis lowering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchingLineWitness {
+    /// Physical labels in path order.
+    pub physical_path: Vec<usize>,
+    /// Logical token at each path position, once per matching layer.
+    pub layer_tokens: Vec<Vec<usize>>,
+    /// Logical-to-physical maps at entry and exit of the routing stage.
+    pub initial_layout: Vec<usize>,
+    pub final_layout: Vec<usize>,
+    /// Expanded physical stream; every inserted adjacent exchange uses three CX gates.
+    pub routed_qasm: String,
+}
+
+/// Physical stream and logical-to-physical maps of a branching-graph routing witness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparseMatchingWitness {
+    pub initial_layout: Vec<usize>,
+    pub final_layout: Vec<usize>,
+    pub routed_qasm: String,
+}
+
+/// Traversals beyond the ordinary single adjoint search on a sparse matching circuit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdjointRefinement {
+    pub reverse_attempts: usize,
+    pub completed_rounds: usize,
+    /// Zero retains the ordinary route. Positive values are the selected extra round.
+    pub selected_round: usize,
+}
+
+/// Fixed-order and two-layer adaptive SWAP-cost routing audit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SwapCostSearch {
+    pub attempted: bool,
+    pub completed: usize,
+    pub raw_policy: usize,
+    pub lowered: bool,
+    pub selected_policy: usize,
+}
+
+/// Completed raw search and native acceptance are separate outcomes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CarriedBeamSearch {
+    pub attempted: bool,
+    pub completed: bool,
+    pub timed_out: bool,
+    pub transitions: usize,
+    pub finalists: usize,
+    pub raw_rank: Option<usize>,
+    pub history: Vec<usize>,
+    pub lowered: bool,
+    pub selected: bool,
+}
+
+/// Separate raw-screen, native-lowering and selection evidence.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeDepthTransfer {
+    pub attempted: bool,
+    pub screened: bool,
+    pub eligible: usize,
+    pub rank: Option<usize>,
+    pub history: Vec<usize>,
+    pub raw_reference: Option<[usize; 3]>,
+    pub raw_challenger: Option<[usize; 3]>,
+    pub replayed: bool,
+    pub timed_out: bool,
+    pub lowered: bool,
+    pub selected: bool,
+    pub native_reference: Option<[usize; 3]>,
+    pub native_challenger: Option<[usize; 3]>,
+}
+
 /// Full transpilation report.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TranspilationReport {
+    /// Exact encoded-SWAP recognition counters, when enabled.
+    pub encoded_swap_stats: Option<super::encoded_swaps::EncodedSwapStats>,
+    /// Exact cross-block Clifford simplification counters, when enabled.
+    pub clifford_simplification_stats:
+        Option<super::clifford_simplification::CliffordSimplificationStats>,
+    /// Final-output comparison with an independently lowered pre-Clifford input.
+    pub clifford_retention_stats: Option<CliffordRetentionStats>,
     /// Shared numerical replacement ledger; not a proof of equivalence.
     pub numerical_budget: super::numerical_policy::NumericalBudget,
     pub stages: Vec<StageSnapshot>,
@@ -62,11 +196,46 @@ pub struct TranspilationReport {
     pub initial_layout: Option<Vec<usize>>,
     /// Physical location of each logical output qubit, when routing ran.
     pub final_layout: Option<Vec<usize>>,
+    /// Number of matching layers and adjacent exchanges, when this router was used.
+    pub layered_matching_line: Option<(usize, usize)>,
+    /// Diagnostic capture requested separately from formal timing.
+    pub layered_matching_line_witness: Option<MatchingLineWitness>,
+    /// Matching layers and adjacent exchanges from an admitted branching target.
+    pub partial_matching_sparse: Option<(usize, usize)>,
+    /// A strict raw improvement selected the reverse-derived sparse start.
+    pub partial_matching_adjoint_selected: bool,
+    pub partial_matching_adjoint_refinement: Option<AdjointRefinement>,
+    pub partial_matching_swap_cost: Option<SwapCostSearch>,
+    pub partial_matching_carried_beam: Option<CarriedBeamSearch>,
+    pub native_depth_transfer: Option<NativeDepthTransfer>,
+    /// Captured before native lowering when the caller requests a replay.
+    pub partial_matching_sparse_witness: Option<SparseMatchingWitness>,
+    /// The winning route used a phase-tree specialization, including its optional line schedule.
+    pub phase_tree_selected: bool,
+    /// The selected route used the native-spelling Fourier recognizer.
+    pub phase_tree_native_qft_selected: bool,
+    /// Number of exact controlled phases covered by a selected Parity Twine route.
+    pub phase_tree_parity_twine_pairs: Option<usize>,
+    /// Raw CNOT count if the line crossing schedule won the depth comparison.
+    pub phase_tree_line_cx: Option<usize>,
+    /// CNOT count before lowering when the persistent edge-difference route won.
+    pub phase_tree_difference_cx: Option<usize>,
+    /// Selected root and CNOT depth when the optional placement comparison was requested.
+    pub phase_tree_difference_depth_choice: Option<PhaseTreeDepthChoice>,
     /// Cheap block-synthesis counters, when that cleanup pass ran. These do
     /// not enable per-pass clocks or diagnostic circuit captures.
     pub two_qubit_block_stats: Option<super::block_synthesis::TwoQubitBlockStats>,
-    /// Exact CX-RZ-CX patterns recovered before routing, when enabled.
+    /// Exact two-wire rotation patterns recovered before routing, when enabled.
     pub phase_gadgets_recovered: Option<usize>,
+    /// Optional diagnostic from the actual recovery pass, before crystallization.
+    pub phase_recovery_output_qasm: Option<String>,
+    pub phase_estimation_star_witness: Option<PhaseStarWitness>,
+    /// Pre-lowering U/CX gates and maps, including the source terminal permutation.
+    pub qft_route_witness: Option<SparseMatchingWitness>,
+    /// Recovered patterns whose central rotation was RZ on the CX target.
+    pub phase_gadgets_recovered_z_core: Option<usize>,
+    /// Recovered patterns whose central rotation was RX on the CX control.
+    pub phase_gadgets_recovered_x_core: Option<usize>,
     /// Numerical local-fusion counters, without detailed profiling clocks.
     pub post_block_fusion_stats: Option<super::local_cleanup::PostBlockFusionStats>,
 }

@@ -14,13 +14,16 @@
 //!
 //! Default is `Static(0.5)` for backward compatibility with existing tests.
 
+use super::routing_counts::DependencyCounts;
+use super::routing_lookahead::{block_tails, LookaheadScratch};
+use super::swap_scoring::{Heuristic, SwapScores};
 use crate::backend::Backend;
 use crate::error::{QRustError, Result};
 use crate::ir::{Circuit, GateType, Operation};
 use crate::transpiler::pass::Pass;
 use crate::transpiler::property_set::PropertySet;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Default weight for the extended-layer (lookahead) contribution to the
 /// SABRE relative-score heuristic. Per Li et al. 2019, ASPLOS, §III.B.
@@ -134,9 +137,29 @@ impl Layout {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TwoQGate {
-    circuit_index: usize,
+    pub(super) circuit_index: usize,
     pub(crate) logical_qubits: [usize; 2],
     pub(crate) successors: Vec<usize>,
+}
+
+/// A refined placement already visited by layout discovery. The score is a
+/// greedy estimate, not a lower bound on the eventual beam route.
+#[derive(Clone, Debug)]
+pub(crate) struct RefinedLayoutCandidate {
+    pub layout: Vec<usize>,
+    pub swap_cost: f64,
+}
+
+/// A complete, independently lowerable alternative to the unchanged incumbent
+/// route. Output-permutation composition and target lowering have not run yet.
+/// The caller must compare validated, lowered outputs before accepting one.
+#[derive(Clone, Debug)]
+pub(crate) struct RoutingOutputCandidate {
+    pub circuit: Circuit,
+    pub initial_layout: Vec<usize>,
+    pub final_layout: Vec<usize>,
+    pub swaps_inserted: usize,
+    pub origin: &'static str,
 }
 
 /// Exact, syntactic diagonal classification. In particular, a nearly-zero U
@@ -152,6 +175,7 @@ fn is_diagonal(name: &GateType, params: &[f64]) -> bool {
             | GateType::Tdg
             | GateType::RZ
             | GateType::CZ
+            | GateType::CU1
             | GateType::CRZ
             | GateType::RZZ
     ) || matches!(name, GateType::U) && params.first() == Some(&0.0)
@@ -272,17 +296,62 @@ pub(crate) fn reverse_gate_graph(gates: &[TwoQGate]) -> Vec<TwoQGate> {
 
 // ─── Routing action & beam ─────────────────────────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum RoutingAction {
     ExecuteGate(usize),
     InsertSwap(usize, usize),
 }
 
 #[derive(Clone)]
+struct Route {
+    layout: Layout,
+    cumulative_cost: f64,
+    actions: Vec<RoutingAction>,
+}
+
+#[derive(Clone, Copy)]
+enum SearchOutput {
+    Layout,
+    Circuit { retain_ties: bool },
+}
+
+/// Children share their prefixes by keeping the index of their last action.
+/// Reverse sweeps only refine placement and can omit the log entirely.
+struct ActionHistory(Option<Vec<(Option<usize>, RoutingAction)>>);
+
+impl ActionHistory {
+    fn record(&mut self, tail: &mut Option<usize>, action: RoutingAction) {
+        if let Some(entries) = &mut self.0 {
+            let index = entries.len();
+            entries.push((*tail, action));
+            *tail = Some(index);
+        }
+    }
+
+    fn route(&self, beam: &Beam) -> Route {
+        let mut actions = Vec::new();
+        if let Some(entries) = &self.0 {
+            let mut cursor = beam.tail;
+            while let Some(index) = cursor {
+                let (previous, action) = entries[index];
+                actions.push(action);
+                cursor = previous;
+            }
+            actions.reverse();
+        }
+        Route {
+            layout: beam.layout.clone(),
+            cumulative_cost: beam.cumulative_cost,
+            actions,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Beam {
     layout: Layout,
-    actions: Vec<RoutingAction>,
-    remaining_deps: Vec<usize>,
+    tail: Option<usize>,
+    remaining_deps: DependencyCounts,
     front_layer: Vec<usize>,
     cumulative_cost: f64,
     executed_count: usize,
@@ -293,12 +362,11 @@ struct Beam {
 
 impl Beam {
     fn new(layout: Layout, preds: &[usize], n_gates: usize) -> Self {
-        let remaining = preds.to_vec();
-        let front: Vec<usize> = (0..n_gates).filter(|&i| remaining[i] == 0).collect();
+        let front: Vec<usize> = (0..n_gates).filter(|&i| preds[i] == 0).collect();
         Beam {
             layout,
-            actions: Vec::new(),
-            remaining_deps: remaining,
+            tail: None,
+            remaining_deps: DependencyCounts::new(preds),
             front_layer: front,
             cumulative_cost: 0.0,
             executed_count: 0,
@@ -308,25 +376,9 @@ impl Beam {
         }
     }
 
-    fn execute_gate(&mut self, gate_idx: usize, gates: &[TwoQGate]) {
-        self.front_layer.retain(|&g| g != gate_idx);
-        self.actions.push(RoutingAction::ExecuteGate(gate_idx));
-        for &succ in &gates[gate_idx].successors {
-            self.remaining_deps[succ] -= 1;
-            if self.remaining_deps[succ] == 0 {
-                self.front_layer.push(succ);
-            }
-        }
-        self.executed_count += 1;
-        if self.executed_count == self.total_gates {
-            self.complete = true;
-        }
-        self.stuck_swaps = 0;
-    }
-
-    fn apply_swap(&mut self, p1: usize, p2: usize) {
+    fn apply_swap(&mut self, p1: usize, p2: usize, history: &mut ActionHistory) {
         self.layout.swap_physical(p1, p2);
-        self.actions.push(RoutingAction::InsertSwap(p1, p2));
+        history.record(&mut self.tail, RoutingAction::InsertSwap(p1, p2));
         self.cumulative_cost += SWAP_COST;
         self.stuck_swaps += 1;
     }
@@ -335,135 +387,25 @@ impl Beam {
 const SWAP_COST: f64 = 3.0;
 
 #[inline]
-fn safe_dist(dist: &[Vec<usize>], a: usize, b: usize) -> f64 {
-    let d = dist[a][b];
-    if d == usize::MAX {
-        1e9
-    } else {
-        d as f64
-    }
-}
-
-/// Build a deterministic extended layer once per routing step, shared by every
-/// candidate score. Zero preserves the immediate-successor legacy policy.
-pub(crate) fn extended_layer<T>(
-    front: &[usize],
-    gates: &[T],
-    remaining: &[usize],
-    limit: usize,
-    successors: fn(&T) -> &[usize],
-) -> Vec<usize> {
-    if limit == 0 {
-        let mut layer: Vec<_> = front
-            .iter()
-            .flat_map(|&g| successors(&gates[g]).iter().copied())
-            .collect();
-        layer.sort_unstable();
-        layer.dedup();
-        return layer;
-    }
-    let mut deps = remaining.to_vec();
-    let mut queue = front.to_vec();
-    let mut layer = Vec::with_capacity(limit);
-    let mut cursor = 0;
-    while cursor < queue.len() && layer.len() < limit {
-        for &next in successors(&gates[queue[cursor]]) {
-            deps[next] -= 1;
-            if deps[next] == 0 {
-                queue.push(next);
-                layer.push(next);
-                if layer.len() == limit {
-                    break;
-                }
-            }
-        }
-        cursor += 1;
-    }
-    layer
-}
-
-#[allow(clippy::too_many_arguments)]
-fn relative_score(
-    layout: &Layout,
-    swap: (usize, usize),
-    front: &[usize],
-    gates: &[TwoQGate],
-    dist: &[Vec<usize>],
-    strategy: LookaheadStrategy,
-    extended: &[usize],
-    normalize: bool,
-) -> f64 {
-    let (pa, pb) = swap;
-    let mut delta_f = 0.0;
-    let mut delta_e = 0.0;
-
-    for &g in front {
-        let p0 = layout.l2p(gates[g].logical_qubits[0]);
-        let p1 = layout.l2p(gates[g].logical_qubits[1]);
-        if p0 != pa && p0 != pb && p1 != pa && p1 != pb {
-            continue;
-        }
-        let old = safe_dist(dist, p0, p1);
-        let np0 = if p0 == pa {
-            pb
-        } else if p0 == pb {
-            pa
-        } else {
-            p0
-        };
-        let np1 = if p1 == pa {
-            pb
-        } else if p1 == pb {
-            pa
-        } else {
-            p1
-        };
-        delta_f += safe_dist(dist, np0, np1) - old;
-    }
-
-    for &g in extended {
-        let p0 = layout.l2p(gates[g].logical_qubits[0]);
-        let p1 = layout.l2p(gates[g].logical_qubits[1]);
-        if p0 != pa && p0 != pb && p1 != pa && p1 != pb {
-            continue;
-        }
-        let old = safe_dist(dist, p0, p1);
-        let np0 = if p0 == pa {
-            pb
-        } else if p0 == pb {
-            pa
-        } else {
-            p0
-        };
-        let np1 = if p1 == pa {
-            pb
-        } else if p1 == pb {
-            pa
-        } else {
-            p1
-        };
-        delta_e += safe_dist(dist, np0, np1) - old;
-    }
-
-    if normalize && matches!(strategy, LookaheadStrategy::Static { .. }) {
-        delta_f /= front.len().max(1) as f64;
-        delta_e /= extended.len().max(1) as f64;
-    }
-    match strategy {
-        LookaheadStrategy::Static { weight } => delta_f + weight * delta_e,
-        LookaheadStrategy::DynamicV2 => {
-            if front.is_empty() || extended.is_empty() {
-                return delta_f;
-            }
-            let scaled_e = delta_e * (front.len() as f64 / extended.len() as f64);
-            delta_f.max(scaled_e)
-        }
-    }
-}
-
-#[inline]
 fn cmp_f64(a: f64, b: f64) -> Ordering {
     a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+}
+
+type ScoredSwap = (f64, (usize, usize));
+
+fn best_swap_prefix(scored: &mut [ScoredSwap], limit: usize) -> &[ScoredSwap] {
+    let keep = limit.min(scored.len());
+    let compare = |a: &ScoredSwap, b: &ScoredSwap| cmp_f64(a.0, b.0).then_with(|| a.1.cmp(&b.1));
+    if keep == scored.len() || scored.iter().any(|entry| entry.0.is_nan()) {
+        // Preserve the previous sort for caller-supplied unordered scores.
+        scored.sort_by(compare);
+    } else {
+        // There is one score per edge. The edge tie-break uniquely orders
+        // every scored SWAP, so sorting only the selected prefix is exact.
+        let (prefix, _, _) = scored.select_nth_unstable_by(keep, compare);
+        prefix.sort_unstable_by(compare);
+    }
+    &scored[..keep]
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -478,94 +420,86 @@ fn beam_sabre_forward(
     strategy: LookaheadStrategy,
     lookahead_size: usize,
     rank_progress: bool,
-) -> Result<Vec<Beam>> {
-    if gates.is_empty() {
-        return Ok(vec![Beam::new(initial_layout.clone(), preds, 0)]);
-    }
+    block_tails: &[usize],
+    output: SearchOutput,
+) -> Result<Vec<Route>> {
+    let mut history = ActionHistory(match output {
+        SearchOutput::Layout => None,
+        SearchOutput::Circuit { .. } => Some(Vec::new()),
+    });
     let mut beams = vec![Beam::new(initial_layout.clone(), preds, gates.len())];
-    let neighbors: Vec<_> = (0..backend.num_qubits)
-        .map(|p| backend.neighbors(p))
-        .collect();
+    let mut lookahead = LookaheadScratch::new(gates.len());
+    let mut swap_scores = SwapScores::new(backend);
+    let mut scored = Vec::new();
+    let mut new_beams = Vec::new();
 
     loop {
         for beam in &mut beams {
             if beam.complete {
                 continue;
             }
-            execute_routable(beam, gates, dist);
+            execute_routable(beam, gates, dist, &mut history);
         }
         if beams.iter().all(|b| b.complete) {
             break;
         }
 
-        let mut new_beams: Vec<Beam> = Vec::new();
-        for beam in &beams {
+        let pre_prune_witness = beams.iter().find_map(|b| b.front_layer.first()).map(|&g| {
+            let [from, to] = gates[g].logical_qubits;
+            (from, to)
+        });
+        for mut beam in beams.drain(..) {
             if beam.complete {
-                new_beams.push(beam.clone());
+                new_beams.push(beam);
                 continue;
             }
-            let extended = extended_layer(
+            // Every child has the same stuck count, regardless of its SWAP.
+            if beam.stuck_swaps + 1 >= 3 * backend.num_qubits {
+                continue;
+            }
+            let extended = lookahead.routing_layer(
                 &beam.front_layer,
                 gates,
-                &beam.remaining_deps,
+                |gate| beam.remaining_deps.get(gate),
                 lookahead_size,
-                |g| &g.successors,
+                block_tails,
             );
-            let mut candidates = Vec::new();
-            for &gate_idx in &beam.front_layer {
-                let g = &gates[gate_idx];
-                let p0 = beam.layout.l2p(g.logical_qubits[0]);
-                let p1 = beam.layout.l2p(g.logical_qubits[1]);
-                for &n in &neighbors[p0] {
-                    let edge = if p0 < n { (p0, n) } else { (n, p0) };
-                    candidates.push(edge);
-                }
-                for &n in &neighbors[p1] {
-                    let edge = if p1 < n { (p1, n) } else { (n, p1) };
-                    candidates.push(edge);
-                }
-            }
-            candidates.sort_unstable();
-            candidates.dedup();
-            let mut scored: Vec<(f64, (usize, usize))> = candidates
-                .iter()
-                .map(|&swap| {
-                    let delta = relative_score(
-                        &beam.layout,
-                        swap,
-                        &beam.front_layer,
-                        gates,
-                        dist,
-                        strategy,
-                        &extended,
-                        lookahead_size > 0,
-                    );
-                    (beam.cumulative_cost + SWAP_COST + delta, swap)
-                })
-                .collect();
-            scored.sort_by(|a, b| cmp_f64(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
-            if scored.is_empty() {
+            swap_scores.update(
+                &beam.layout,
+                &beam.front_layer,
+                extended,
+                gates,
+                dist,
+                lookahead_size > 0,
+                Heuristic::Routing(strategy),
+            );
+            scored.clear();
+            scored.extend(
+                swap_scores
+                    .iter()
+                    .map(|(delta, swap)| (beam.cumulative_cost + SWAP_COST + delta, swap)),
+            );
+            let ranked = best_swap_prefix(&mut scored, branch_factor);
+            if ranked.is_empty() {
                 // Beam is stuck (no path in disconnected topology). Drop it.
                 continue;
             }
-            let best_delta = scored[0].0 - beam.cumulative_cost - SWAP_COST;
-            let effective_branch = if best_delta >= 0.0 {
-                1
-            } else {
-                branch_factor.min(scored.len())
-            };
-            for i in 0..effective_branch {
-                let mut child = beam.clone();
-                let (_, swap) = scored[i];
-                child.apply_swap(swap.0, swap.1);
-                if child.stuck_swaps < 3 * backend.num_qubits {
+            let best_delta = ranked[0].0 - beam.cumulative_cost - SWAP_COST;
+            let effective_branch = if best_delta >= 0.0 { 1 } else { ranked.len() };
+            if let Some((&(_, last), siblings)) = ranked[..effective_branch].split_last() {
+                for &(_, swap) in siblings {
+                    let mut child = beam.clone();
+                    child.apply_swap(swap.0, swap.1, &mut history);
                     new_beams.push(child);
                 }
+                // Give the last child ownership without changing tie order.
+                beam.apply_swap(last.0, last.1, &mut history);
+                new_beams.push(beam);
             }
         }
         if rank_progress {
             for child in &mut new_beams {
-                execute_routable(child, gates, dist);
+                execute_routable(child, gates, dist, &mut history);
             }
             let distance = |beam: &Beam| -> usize {
                 beam.front_layer
@@ -586,69 +520,173 @@ fn beam_sabre_forward(
                             .cmp(&b.layout.logical_to_physical)
                     })
             });
-            let mut seen = HashSet::new();
-            new_beams.retain(|beam| {
-                seen.insert((
-                    beam.layout.logical_to_physical.clone(),
-                    beam.remaining_deps.clone(),
-                    beam.front_layer.clone(),
-                ))
-            });
+            deduplicate_beams(&mut new_beams);
             // Every unfinished child has exhausted its free gates. It needs
             // another SWAP, so cannot improve this completed child's cost.
             if let Some(completed) = new_beams.iter().find(|b| b.complete) {
-                return Ok(vec![completed.clone()]);
+                if matches!(output, SearchOutput::Circuit { retain_ties: true }) {
+                    let cost = completed.cumulative_cost;
+                    return Ok(new_beams
+                        .iter()
+                        .filter(|b| b.complete && b.cumulative_cost == cost)
+                        .map(|b| history.route(b))
+                        .collect());
+                }
+                return Ok(vec![history.route(completed)]);
             }
         } else {
             new_beams.sort_by(|a, b| cmp_f64(a.cumulative_cost, b.cumulative_cost));
         }
 
-        // Extract witness BEFORE dropping stuck beams.
-        let pre_prune_witness: Option<(usize, usize)> = beams
-            .iter()
-            .find(|b| !b.front_layer.is_empty())
-            .and_then(|b| {
-                b.front_layer
-                    .first()
-                    .map(|&gi| (gates[gi].logical_qubits[0], gates[gi].logical_qubits[1]))
-            });
-
         new_beams.truncate(beam_width);
-        beams = new_beams;
+        std::mem::swap(&mut beams, &mut new_beams);
         if beams.is_empty() {
             let (from, to) = pre_prune_witness.unwrap_or((0, 0));
             return Err(QRustError::DisconnectedTopology { from, to });
         }
     }
-    Ok(beams)
+    Ok(beams.iter().map(|beam| history.route(beam)).collect())
 }
 
-fn execute_routable(beam: &mut Beam, gates: &[TwoQGate], dist: &[Vec<usize>]) {
-    loop {
-        let routable: Vec<usize> = beam
-            .front_layer
-            .iter()
-            .filter(|&&g| {
-                let p0 = beam.layout.l2p(gates[g].logical_qubits[0]);
-                let p1 = beam.layout.l2p(gates[g].logical_qubits[1]);
-                dist[p0][p1] == 1
-            })
-            .cloned()
-            .collect();
-        if routable.is_empty() {
-            break;
+// Unexecuted gates are closed under taking successors. Their minimal elements
+// are exactly the ready frontier, which therefore determines all remaining
+// dependency counts on this fixed graph. Keep frontier order as part of the
+// key because gate execution and floating-point scoring depend on that order.
+fn deduplicate_beams(beams: &mut Vec<Beam>) {
+    let mut by_layout: HashMap<&[usize], Vec<usize>> = HashMap::new();
+    let keep: Vec<bool> = beams
+        .iter()
+        .enumerate()
+        .map(|(index, beam)| {
+            let prior = by_layout
+                .entry(&beam.layout.logical_to_physical)
+                .or_default();
+            let duplicate = prior.iter().any(|&other| {
+                if beams[other].front_layer != beam.front_layer {
+                    return false;
+                }
+                debug_assert!(beams[other].remaining_deps == beam.remaining_deps);
+                true
+            });
+            if !duplicate {
+                prior.push(index);
+            }
+            !duplicate
+        })
+        .collect();
+    let mut keep = keep.into_iter();
+    beams.retain(|_| keep.next().unwrap());
+}
+
+fn execute_routable(
+    beam: &mut Beam,
+    gates: &[TwoQGate],
+    dist: &[Vec<usize>],
+    history: &mut ActionHistory,
+) {
+    let Beam {
+        layout,
+        front_layer,
+        remaining_deps,
+        tail,
+        executed_count,
+        stuck_swaps,
+        ..
+    } = beam;
+    drain_routable(front_layer, layout, gates, dist, |g, front| {
+        history.record(tail, RoutingAction::ExecuteGate(g));
+        for &succ in &gates[g].successors {
+            if remaining_deps.release(succ) {
+                front.push(succ);
+            }
         }
-        for g in routable {
-            beam.execute_gate(g, gates);
+        *executed_count += 1;
+        *stuck_swaps = 0;
+    });
+    beam.complete = beam.executed_count == beam.total_gates;
+}
+
+/// Consume ready gates in frontier order. A gate blocked at this placement
+/// remains blocked until a SWAP, so compact it into the consumed prefix.
+/// Newly ready successors append behind the original frontier, preserving the
+/// old breadth-first execution order and the order of the remaining frontier.
+pub(super) fn drain_routable(
+    front: &mut Vec<usize>,
+    layout: &Layout,
+    gates: &[TwoQGate],
+    dist: &[Vec<usize>],
+    mut execute: impl FnMut(usize, &mut Vec<usize>),
+) {
+    let mut read = 0;
+    let mut blocked = 0;
+    while read < front.len() {
+        let gate = front[read];
+        read += 1;
+        let [a, b] = gates[gate].logical_qubits.map(|q| layout.l2p(q));
+        if dist[a][b] == 1 {
+            execute(gate, front);
+        } else {
+            front[blocked] = gate;
+            blocked += 1;
         }
     }
+    front.truncate(blocked);
+}
+
+fn route_by_shortest_paths(
+    gates: &[TwoQGate],
+    preds: &[usize],
+    connectivity: &Backend,
+    dist: &[Vec<usize>],
+    initial: &Layout,
+) -> Result<Route> {
+    let mut beam = Beam::new(initial.clone(), preds, gates.len());
+    let mut history = ActionHistory(Some(Vec::new()));
+    while !beam.complete {
+        execute_routable(&mut beam, gates, dist, &mut history);
+        if beam.complete {
+            break;
+        }
+        let Some((_, a, b)) = beam
+            .front_layer
+            .iter()
+            .map(|&index| {
+                let [a, b] = gates[index].logical_qubits;
+                (dist[beam.layout.l2p(a)][beam.layout.l2p(b)], a, b)
+            })
+            .min()
+        else {
+            return Err(QRustError::Routing(
+                "nonempty routing DAG has no ready gate".into(),
+            ));
+        };
+        let mut from = beam.layout.l2p(a);
+        let to = beam.layout.l2p(b);
+        if dist[from][to] == usize::MAX {
+            return Err(QRustError::DisconnectedTopology { from: a, to: b });
+        }
+        // Keep the target fixed and decrease the distance on every step. The
+        // next frontier drain must execute at least this nominated gate.
+        while dist[from][to] > 1 {
+            let next_distance = dist[from][to] - 1;
+            let next = connectivity
+                .neighbors(from)
+                .into_iter()
+                .filter(|&q| dist[q][to] == next_distance)
+                .min()
+                .ok_or_else(|| QRustError::Routing("no next hop on routing path".into()))?;
+            beam.apply_swap(from, next, &mut history);
+            from = next;
+        }
+    }
+    Ok(history.route(&beam))
 }
 
 // ─── Circuit reconstruction ────────────────────────────────────────────────
 
 fn reconstruct_circuit(
     original: &Circuit,
-    beam: &Beam,
+    beam: &Route,
     initial_layout: &Layout,
     gates: &[TwoQGate],
     num_physical: usize,
@@ -784,6 +822,7 @@ impl Default for BeamSabrePass {
 
 impl BeamSabrePass {
     pub fn try_run(&self, circuit: &Circuit, property_set: &mut PropertySet) -> Result<Circuit> {
+        property_set.remove::<Vec<RoutingOutputCandidate>>("routing_output_candidates");
         crate::transpiler::validate_circuit_structure(circuit)?;
         crate::transpiler::validate_static_semantics(circuit)?;
         if circuit.num_qubits > self.backend.num_qubits {
@@ -833,11 +872,19 @@ impl BeamSabrePass {
                 if let Some(value) = property_set.get::<usize>("routing_lookahead_size") {
                     properties.insert("routing_lookahead_size", *value);
                 }
+                if let Some(scope) =
+                    property_set.get::<super::RoutingBlockLookahead>("routing_block_lookahead")
+                {
+                    properties.insert("routing_block_lookahead", *scope);
+                }
                 if let Some(value) = property_set.get::<bool>("routing_rank_progress") {
                     properties.insert("routing_rank_progress", *value);
                 }
                 if let Some(value) = property_set.get::<bool>("routing_commute_diagonal") {
                     properties.insert("routing_commute_diagonal", *value);
+                }
+                if let Some(value) = property_set.get::<bool>("routing_shortest_path_fallback") {
+                    properties.insert("routing_shortest_path_fallback", *value);
                 }
                 let mut segment_pass = self.clone();
                 if !first {
@@ -929,6 +976,29 @@ impl BeamSabrePass {
             .unwrap_or(false);
         let (gates, preds, single_q_ops) = build_gate_graph(circuit, commute_diagonal);
 
+        if property_set
+            .get::<bool>("routing_shortest_path_fallback")
+            .copied()
+            .unwrap_or(false)
+        {
+            let route =
+                route_by_shortest_paths(&gates, &preds, &connectivity, &dist, &requested_layout)?;
+            property_set.insert(
+                "initial_layout",
+                requested_layout.logical_to_physical.clone(),
+            );
+            property_set.insert("final_layout", route.layout.logical_to_physical.clone());
+            property_set.insert("swaps_inserted", route.cumulative_cost as usize / 3);
+            return Ok(reconstruct_circuit(
+                circuit,
+                &route,
+                &requested_layout,
+                &gates,
+                self.backend.num_qubits,
+                &single_q_ops,
+            ));
+        }
+
         let lookahead_size = property_set
             .get::<usize>("routing_lookahead_size")
             .copied()
@@ -937,11 +1007,17 @@ impl BeamSabrePass {
             .get::<bool>("routing_rank_progress")
             .copied()
             .unwrap_or(true);
+        let retain_candidates = property_set
+            .get::<bool>("retain_routing_candidates")
+            .copied()
+            .unwrap_or(false);
         let mut best_layout = requested_layout;
 
-        let mut best_beam: Option<Beam> = None;
+        let mut best_beam: Option<Route> = None;
         let mut best_cost = f64::MAX;
         let mut best_initial_layout = best_layout.clone();
+        let mut depth_candidate: Option<RoutingOutputCandidate> = None;
+        let mut visited_initial_layouts = HashSet::new();
 
         let reversed_gates = reverse_gate_graph(&gates);
         let reversed_preds: Vec<usize> = {
@@ -954,8 +1030,27 @@ impl BeamSabrePass {
             counts
         };
 
+        let use_blocks = property_set
+            .get::<super::RoutingBlockLookahead>("routing_block_lookahead")
+            .is_some();
+        let forward_blocks = if use_blocks {
+            block_tails(&gates, &preds, &[])
+        } else {
+            Vec::new()
+        };
+        let reverse_blocks = if use_blocks && self.bidir_iterations > 1 {
+            block_tails(&reversed_gates, &reversed_preds, &[])
+        } else {
+            Vec::new()
+        };
+
         for iter in 0..self.bidir_iterations {
             let current_initial = best_layout.clone();
+            // The forward and backward searches are deterministic. A layout
+            // already visited in this sweep can only repeat known candidates.
+            if !visited_initial_layouts.insert(current_initial.logical_to_physical.clone()) {
+                break;
+            }
             let fwd = beam_sabre_forward(
                 &gates,
                 &preds,
@@ -967,6 +1062,10 @@ impl BeamSabrePass {
                 self.lookahead_strategy,
                 lookahead_size,
                 rank_progress,
+                &forward_blocks,
+                SearchOutput::Circuit {
+                    retain_ties: retain_candidates,
+                },
             )?;
             let fwd_best = fwd
                 .iter()
@@ -980,6 +1079,34 @@ impl BeamSabrePass {
                 best_cost = fwd_best.cumulative_cost;
                 best_beam = Some(fwd_best.clone());
                 best_initial_layout = current_initial.clone();
+                depth_candidate = None;
+            }
+            if retain_candidates && fwd_best.cumulative_cost == best_cost {
+                for candidate in &fwd {
+                    if candidate.cumulative_cost != best_cost {
+                        continue;
+                    }
+                    let output = reconstruct_circuit(
+                        circuit,
+                        candidate,
+                        &current_initial,
+                        &gates,
+                        self.backend.num_qubits,
+                        &single_q_ops,
+                    );
+                    if depth_candidate
+                        .as_ref()
+                        .map_or(true, |previous| output.depth() < previous.circuit.depth())
+                    {
+                        depth_candidate = Some(RoutingOutputCandidate {
+                            circuit: output,
+                            initial_layout: current_initial.logical_to_physical.clone(),
+                            final_layout: candidate.layout.logical_to_physical.clone(),
+                            swaps_inserted: candidate.cumulative_cost as usize / 3,
+                            origin: "equal_swap_depth",
+                        });
+                    }
+                }
             }
             if iter + 1 < self.bidir_iterations {
                 let bwd = beam_sabre_forward(
@@ -993,6 +1120,8 @@ impl BeamSabrePass {
                     self.lookahead_strategy,
                     lookahead_size,
                     rank_progress,
+                    &reverse_blocks,
+                    SearchOutput::Layout,
                 )?;
                 let bwd_best = bwd
                     .iter()
@@ -1018,14 +1147,107 @@ impl BeamSabrePass {
         property_set.insert("final_layout", winning.layout.logical_to_physical.clone());
         property_set.insert("swaps_inserted", winning.cumulative_cost as usize / 3);
 
-        Ok(reconstruct_circuit(
+        let output = reconstruct_circuit(
             circuit,
             &winning,
             &best_initial_layout,
             &gates,
             self.backend.num_qubits,
             &single_q_ops,
-        ))
+        );
+        if retain_candidates {
+            let mut candidates = Vec::with_capacity(2);
+            if let Some(candidate) = depth_candidate {
+                if candidate.circuit != output
+                    || candidate.initial_layout != best_initial_layout.logical_to_physical
+                    || candidate.final_layout != winning.layout.logical_to_physical
+                {
+                    candidates.push(candidate);
+                }
+            }
+
+            // Spend at most one extra forward search on a refined placement
+            // that the greedy score considered close. One SWAP of slack is a
+            // bounded exploration policy, not a dominance or optimality proof.
+            // The incumbent trajectory and every candidate already visited by
+            // it are preserved, so this cannot redirect bidirectional search.
+            let alternate = property_set
+                .get::<Vec<RefinedLayoutCandidate>>("sabre_refined_layout_candidates")
+                .and_then(|layouts| {
+                    layouts
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.layout.len() == circuit.num_qubits
+                                && candidate.swap_cost.is_finite()
+                                && candidate.swap_cost >= 0.0
+                                && candidate.swap_cost <= best_cost + SWAP_COST
+                                && !visited_initial_layouts.contains(&candidate.layout)
+                        })
+                        .min_by(|a, b| cmp_f64(a.swap_cost, b.swap_cost))
+                });
+            if let Some(alternate) = alternate {
+                if let Ok(initial) =
+                    Layout::from_l2p(alternate.layout.clone(), self.backend.num_qubits)
+                {
+                    if let Ok(routes) = beam_sabre_forward(
+                        &gates,
+                        &preds,
+                        &connectivity,
+                        &dist,
+                        &initial,
+                        self.beam_width,
+                        self.branch_factor,
+                        self.lookahead_strategy,
+                        lookahead_size,
+                        rank_progress,
+                        &forward_blocks,
+                        SearchOutput::Circuit { retain_ties: true },
+                    ) {
+                        let mut alternate_best: Option<RoutingOutputCandidate> = None;
+                        for route in routes {
+                            let routed = reconstruct_circuit(
+                                circuit,
+                                &route,
+                                &initial,
+                                &gates,
+                                self.backend.num_qubits,
+                                &single_q_ops,
+                            );
+                            let swaps = route.cumulative_cost as usize / 3;
+                            if alternate_best.as_ref().map_or(true, |previous| {
+                                (swaps, routed.depth())
+                                    < (previous.swaps_inserted, previous.circuit.depth())
+                            }) {
+                                alternate_best = Some(RoutingOutputCandidate {
+                                    circuit: routed,
+                                    initial_layout: initial.logical_to_physical.clone(),
+                                    final_layout: route.layout.logical_to_physical.clone(),
+                                    swaps_inserted: swaps,
+                                    origin: "refined_layout_forward",
+                                });
+                            }
+                        }
+                        if let Some(candidate) = alternate_best {
+                            let distinct = |other: &RoutingOutputCandidate| {
+                                other.circuit != candidate.circuit
+                                    || other.initial_layout != candidate.initial_layout
+                                    || other.final_layout != candidate.final_layout
+                            };
+                            if (candidate.circuit != output
+                                || candidate.initial_layout
+                                    != best_initial_layout.logical_to_physical
+                                || candidate.final_layout != winning.layout.logical_to_physical)
+                                && candidates.iter().all(distinct)
+                            {
+                                candidates.push(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            property_set.insert("routing_output_candidates", candidates);
+        }
+        Ok(output)
     }
 }
 
@@ -1066,6 +1288,160 @@ mod tests {
             bidir_iterations: bidir,
             lookahead_strategy: LookaheadStrategy::default(),
         }
+    }
+
+    #[test]
+    fn lookahead_contracts_only_unbranched_consecutive_pairs() {
+        // 0--1 shares a wire pair in reverse orientation. Node 1 then forks
+        // to 2 and 3, which converge at 4. Even the same-pair branch 1--2
+        // and the same-pair edge 2--4 must remain distinct. The next 0,1
+        // pair after the intervening 4--5 interaction forms a new block.
+        let spec = [
+            ([0, 1], vec![1]),
+            ([1, 0], vec![2, 3]),
+            ([0, 1], vec![4]),
+            ([2, 3], vec![4]),
+            ([0, 1], vec![5]),
+            ([0, 2], vec![6]),
+            ([1, 0], vec![7]),
+            ([0, 1], vec![]),
+        ];
+        let gates: Vec<_> = spec
+            .into_iter()
+            .enumerate()
+            .map(|(i, (pair, succ))| TwoQGate {
+                circuit_index: i,
+                logical_qubits: pair,
+                successors: succ,
+            })
+            .collect();
+        let preds = [0, 1, 1, 1, 2, 1, 1, 1];
+        let tails = block_tails(&gates, &preds, &[]);
+        assert_eq!(tails, [1, 1, 2, 3, 4, 5, 7, 7]);
+        let mut spaced = gates.clone();
+        for gate in &mut spaced {
+            gate.circuit_index *= 2;
+        }
+        let fenced = block_tails(&spaced, &preds, &[1]);
+        assert_eq!(fenced[0], 0);
+        let reverse = reverse_gate_graph(&spaced);
+        let reverse_preds: Vec<_> = spaced
+            .iter()
+            .rev()
+            .map(|gate| gate.successors.len())
+            .collect();
+        assert_eq!(block_tails(&reverse, &reverse_preds, &[1])[6], 6);
+        let mut scratch = LookaheadScratch::new(gates.len());
+        assert_eq!(
+            scratch.routing_layer(&[0], &gates, |i| preds[i], 5, &[]),
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            scratch.routing_layer(&[0], &gates, |i| preds[i], 5, &tails),
+            [2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            scratch.routing_layer(&[0], &gates, |i| preds[i], 0, &tails),
+            [2, 3]
+        );
+        // The stored dependency count may reflect predecessors already executed.
+        assert_eq!(
+            scratch.routing_layer(
+                &[3],
+                &gates,
+                |i| if i == 4 { 1 } else { preds[i] },
+                1,
+                &tails
+            ),
+            [4]
+        );
+        let rev = reverse_gate_graph(&gates);
+        let rev_preds: Vec<usize> = gates.iter().rev().map(|g| g.successors.len()).collect();
+        assert_eq!(block_tails(&rev, &rev_preds, &[]), [1, 1, 2, 3, 4, 5, 7, 7]);
+    }
+
+    #[test]
+    fn block_lookahead_preserves_direction_and_local_gates_across_routing() {
+        let mut c = Circuit::new(4, 0);
+        for (a, b) in [(0, 3), (3, 0), (0, 3), (1, 2), (1, 3), (0, 3)] {
+            c.add_op(Operation::Gate {
+                name: GateType::CX,
+                qubits: vec![a, b],
+                params: vec![],
+            });
+            c.add_op(Operation::Gate {
+                name: GateType::RY,
+                qubits: vec![b],
+                params: vec![0.37],
+            });
+        }
+        let source = circuit_to_unitary(&c);
+        for scope in [
+            super::super::RoutingBlockLookahead::Beam,
+            super::super::RoutingBlockLookahead::Both,
+        ] {
+            let mut properties = PropertySet::new();
+            properties.insert("routing_block_lookahead", scope);
+            let backend = Backend::linear(4);
+            let layout = super::super::layout::SabreLayoutPass {
+                backend: backend.clone(),
+                num_trials: 2,
+                num_iterations: 1,
+            };
+            layout.try_run(&c, &mut properties).unwrap();
+            let routed = default_pass(backend, 4, 3, 1)
+                .try_run(&c, &mut properties)
+                .unwrap();
+            let logical = extract_logical_unitary(
+                &circuit_to_unitary(&routed),
+                4,
+                properties.get::<Vec<usize>>("initial_layout").unwrap(),
+                properties.get::<Vec<usize>>("final_layout").unwrap(),
+            );
+            assert!((unitary_fidelity(&source, &logical) - 1.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn frontier_preserves_gate_order_and_blocked_successors() {
+        let gates: Vec<_> = [
+            ([0, 2], vec![]),
+            ([2, 3], vec![3]),
+            ([0, 1], vec![4, 5]),
+            ([0, 1], vec![6]),
+            ([1, 2], vec![6]),
+            ([1, 3], vec![]),
+            ([3, 4], vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(circuit_index, (logical_qubits, successors))| TwoQGate {
+            circuit_index,
+            logical_qubits,
+            successors,
+        })
+        .collect();
+        let dist = Backend::linear(5).shortest_path_matrix();
+        let mut beam = Beam::new(Layout::trivial(5, 5), &[0, 0, 0, 1, 1, 1, 2], gates.len());
+        beam.front_layer = vec![2, 0, 1];
+        let mut history = ActionHistory(Some(Vec::new()));
+        execute_routable(&mut beam, &gates, &dist, &mut history);
+        assert_eq!(beam.front_layer, [0, 5]);
+        assert!(!beam.complete);
+        beam.apply_swap(1, 2, &mut history);
+        execute_routable(&mut beam, &gates, &dist, &mut history);
+        assert!(beam.complete);
+        assert!(beam.front_layer.is_empty());
+        let order: Vec<_> = history
+            .route(&beam)
+            .actions
+            .into_iter()
+            .filter_map(|action| match action {
+                RoutingAction::ExecuteGate(gate) => Some(gate),
+                RoutingAction::InsertSwap(_, _) => None,
+            })
+            .collect();
+        assert_eq!(order, [2, 1, 4, 3, 6, 0, 5]);
     }
 
     #[test]
@@ -1137,28 +1513,78 @@ mod tests {
     }
 
     #[test]
+    fn controlled_phases_share_diagonal_epochs_but_not_local_fences() {
+        let mut circuit = Circuit::new(4, 0);
+        for (name, pair, params) in [
+            (GateType::CU1, [0, 1], vec![0.2]),
+            (GateType::CZ, [2, 0], vec![]),
+            (GateType::RZZ, [0, 3], vec![-0.3]),
+        ] {
+            circuit.add_op(Operation::Gate {
+                name,
+                qubits: pair.to_vec(),
+                params,
+            });
+        }
+        circuit.add_op(Operation::Gate {
+            name: GateType::U,
+            qubits: vec![0],
+            params: vec![0.0, 0.7, -0.2],
+        });
+        circuit.add_op(Operation::Gate {
+            name: GateType::CU1,
+            qubits: vec![1, 0],
+            params: vec![1e-15],
+        });
+        circuit.add_op(Operation::Gate {
+            name: GateType::H,
+            qubits: vec![0],
+            params: vec![],
+        });
+        for pair in [[0, 2], [3, 0]] {
+            circuit.add_op(Operation::Gate {
+                name: GateType::CU1,
+                qubits: pair.to_vec(),
+                params: vec![-0.4],
+            });
+        }
+        let (gates, predecessors, _) = build_gate_graph(&circuit, true);
+        assert_eq!(predecessors, vec![0, 0, 0, 0, 4, 4]);
+        for gate in &gates[..4] {
+            assert_eq!(gate.successors, vec![4, 5]);
+        }
+        let reversed = reverse_gate_graph(&gates);
+        assert_eq!(reversed[0].successors, vec![2, 3, 4, 5]);
+        assert_eq!(reversed[1].successors, vec![2, 3, 4, 5]);
+        let (_, strict_predecessors, _) = build_gate_graph(&circuit, false);
+        assert_eq!(strict_predecessors, vec![0, 1, 1, 2, 2, 2]);
+    }
+
+    #[test]
     fn only_exact_diagonal_locals_allow_routing_reordering() {
-        for theta in [0.0, 1e-15, -1e-15, std::f64::consts::TAU] {
-            let mut circuit = Circuit::new(3, 0);
-            circuit.add_op(Operation::Gate {
-                name: GateType::RZZ,
-                qubits: vec![0, 1],
-                params: vec![0.2],
-            });
-            circuit.add_op(Operation::Gate {
-                name: GateType::U,
-                qubits: vec![0],
-                params: vec![theta, 0.3, -0.1],
-            });
-            circuit.add_op(Operation::Gate {
-                name: GateType::RZZ,
-                qubits: vec![0, 2],
-                params: vec![0.4],
-            });
-            let (_, predecessors, _) = build_gate_graph(&circuit, true);
-            assert_eq!(predecessors, vec![0, usize::from(theta != 0.0)]);
-            let (_, strict, _) = build_gate_graph(&circuit, false);
-            assert_eq!(strict, vec![0, 1]);
+        for name in [GateType::RZZ, GateType::CU1] {
+            for theta in [0.0, 1e-15, -1e-15, std::f64::consts::TAU] {
+                let mut circuit = Circuit::new(3, 0);
+                circuit.add_op(Operation::Gate {
+                    name: name.clone(),
+                    qubits: vec![0, 1],
+                    params: vec![0.2],
+                });
+                circuit.add_op(Operation::Gate {
+                    name: GateType::U,
+                    qubits: vec![0],
+                    params: vec![theta, 0.3, -0.1],
+                });
+                circuit.add_op(Operation::Gate {
+                    name: name.clone(),
+                    qubits: vec![0, 2],
+                    params: vec![0.4],
+                });
+                let (_, predecessors, _) = build_gate_graph(&circuit, true);
+                assert_eq!(predecessors, vec![0, usize::from(theta != 0.0)]);
+                let (_, strict, _) = build_gate_graph(&circuit, false);
+                assert_eq!(strict, vec![0, 1]);
+            }
         }
     }
 
@@ -1175,18 +1601,51 @@ mod tests {
             });
         }
         let (gates, preds, _) = build_gate_graph(&circuit, false);
+        let mut scratch = LookaheadScratch::new(gates.len());
         assert_eq!(
-            extended_layer(&[0], &gates, &preds, 0, |g| &g.successors),
+            scratch.extended_layer(&[0], &gates, |gate| preds[gate], 0, |g| &g.successors),
             vec![1]
         );
         assert_eq!(
-            extended_layer(&[0], &gates, &preds, 20, |g| &g.successors),
+            scratch.extended_layer(&[0], &gates, |gate| preds[gate], 20, |g| &g.successors),
             vec![1, 2]
         );
         assert_eq!(
-            extended_layer(&[0], &gates, &preds, 1, |g| &g.successors),
+            scratch.extended_layer(&[0], &gates, |gate| preds[gate], 1, |g| &g.successors),
             vec![1]
         );
+    }
+
+    #[test]
+    fn partial_swap_ranking_preserves_full_sort_prefix() {
+        let scores = [
+            (3.0, (0, 1)),
+            (-0.0, (1, 2)),
+            (2.0, (2, 3)),
+            (0.0, (3, 4)),
+            (2.0, (4, 5)),
+            (f64::INFINITY, (5, 6)),
+            (f64::NEG_INFINITY, (6, 7)),
+            (2.0, (7, 8)),
+        ];
+        let unordered = [(1.0, (0, 1)), (f64::NAN, (1, 2)), (1.0, (2, 3))];
+        let bits = |values: &[ScoredSwap]| -> Vec<_> {
+            values
+                .iter()
+                .map(|&(score, edge)| (score.to_bits(), edge))
+                .collect()
+        };
+        for input in [scores.as_slice(), unordered.as_slice()] {
+            for limit in 1..=input.len() + 1 {
+                let mut full = input.to_vec();
+                full.sort_by(|a, b| cmp_f64(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+                let mut partial = input.to_vec();
+                assert_eq!(
+                    bits(best_swap_prefix(&mut partial, limit)),
+                    bits(&full[..limit.min(full.len())])
+                );
+            }
+        }
     }
 
     #[test]
@@ -1214,6 +1673,163 @@ mod tests {
                 properties.get::<Vec<usize>>("final_layout"),
                 first.get::<Vec<usize>>("final_layout")
             );
+        }
+    }
+
+    #[test]
+    fn retained_routes_preserve_incumbent_and_have_valid_complete_mappings() {
+        let mut circuit = Circuit::new(5, 0);
+        for (i, pair) in [[0, 4], [1, 3], [0, 2], [2, 4], [0, 3]]
+            .into_iter()
+            .enumerate()
+        {
+            circuit.add_op(Operation::Gate {
+                name: GateType::CU1,
+                qubits: pair.to_vec(),
+                params: vec![0.13 * (i + 1) as f64],
+            });
+        }
+        circuit.add_op(Operation::Gate {
+            name: GateType::H,
+            qubits: vec![0],
+            params: vec![],
+        });
+        circuit.add_op(Operation::Gate {
+            name: GateType::CX,
+            qubits: vec![0, 4],
+            params: vec![],
+        });
+        let pass = default_pass(Backend::linear(5), 4, 3, 2);
+        let original = circuit_to_unitary(&circuit);
+        let mut saw_alternate = false;
+        for commute in [false, true] {
+            for rank_progress in [false, true] {
+                let mut ordinary = PropertySet::new();
+                let mut retained = PropertySet::new();
+                for properties in [&mut ordinary, &mut retained] {
+                    properties.insert("routing_commute_diagonal", commute);
+                    properties.insert("routing_rank_progress", rank_progress);
+                }
+                retained.insert("retain_routing_candidates", true);
+                retained.insert(
+                    "sabre_refined_layout_candidates",
+                    vec![
+                        RefinedLayoutCandidate {
+                            layout: vec![4, 3, 2, 1, 0],
+                            swap_cost: 0.0,
+                        },
+                        RefinedLayoutCandidate {
+                            layout: vec![1, 3, 0, 4, 2],
+                            swap_cost: 0.0,
+                        },
+                        RefinedLayoutCandidate {
+                            layout: vec![2, 4, 1, 0, 3],
+                            swap_cost: 0.0,
+                        },
+                    ],
+                );
+                let incumbent = pass.try_run(&circuit, &mut ordinary).unwrap();
+                assert_eq!(incumbent, pass.try_run(&circuit, &mut retained).unwrap());
+                for key in ["initial_layout", "final_layout"] {
+                    assert_eq!(
+                        ordinary.get::<Vec<usize>>(key),
+                        retained.get::<Vec<usize>>(key)
+                    );
+                }
+                assert_eq!(
+                    ordinary.get::<usize>("swaps_inserted"),
+                    retained.get::<usize>("swaps_inserted")
+                );
+                let candidates = retained
+                    .get::<Vec<RoutingOutputCandidate>>("routing_output_candidates")
+                    .unwrap();
+                assert!(candidates.len() <= 2);
+                assert!(
+                    candidates
+                        .iter()
+                        .filter(|c| c.origin == "refined_layout_forward")
+                        .count()
+                        <= 1
+                );
+                for candidate in candidates {
+                    saw_alternate |= candidate.origin == "refined_layout_forward";
+                    assert_eq!(candidate.initial_layout.len(), 5);
+                    assert_eq!(candidate.final_layout.len(), 5);
+                    assert_eq!(
+                        candidate.swaps_inserted,
+                        candidate
+                            .circuit
+                            .operations
+                            .iter()
+                            .filter(|op| matches!(
+                                op,
+                                Operation::Gate {
+                                    name: GateType::SWAP,
+                                    ..
+                                }
+                            ))
+                            .count()
+                    );
+                    for op in &candidate.circuit.operations {
+                        if let Operation::Gate { qubits, .. } = op {
+                            if qubits.len() == 2 {
+                                assert_eq!(qubits[0].abs_diff(qubits[1]), 1);
+                            }
+                        }
+                    }
+                    let logical = extract_logical_unitary(
+                        &circuit_to_unitary(&candidate.circuit),
+                        5,
+                        &candidate.initial_layout,
+                        &candidate.final_layout,
+                    );
+                    // Routing adds no phase: every input column must agree.
+                    assert!((&logical - &original).norm() < 1e-10);
+                }
+            }
+        }
+        assert!(
+            saw_alternate,
+            "the alternate-layout branch must be exercised"
+        );
+    }
+
+    #[test]
+    fn routing_candidates_are_cleared_across_disabled_barrier_and_error_runs() {
+        let pass = default_pass(Backend::linear(3), 4, 3, 2);
+        let stale = RoutingOutputCandidate {
+            circuit: Circuit::new(3, 0),
+            initial_layout: vec![0, 1, 2],
+            final_layout: vec![0, 1, 2],
+            swaps_inserted: 0,
+            origin: "stale",
+        };
+        let mut circuit = Circuit::new(3, 0);
+        circuit.add_op(Operation::Gate {
+            name: GateType::CX,
+            qubits: vec![0, 2],
+            params: vec![],
+        });
+        for mode in 0..3 {
+            let mut properties = PropertySet::new();
+            properties.insert("retain_routing_candidates", mode != 0);
+            properties.insert("routing_output_candidates", vec![stale.clone()]);
+            let mut input = circuit.clone();
+            if mode == 1 {
+                input.add_op(Operation::Barrier {
+                    qubits: vec![0, 1, 2],
+                });
+            } else if mode == 2 {
+                input.add_op(Operation::Gate {
+                    name: GateType::CX,
+                    qubits: vec![0, 9],
+                    params: vec![],
+                });
+            }
+            assert_eq!(pass.try_run(&input, &mut properties).is_ok(), mode != 2);
+            assert!(properties
+                .get::<Vec<RoutingOutputCandidate>>("routing_output_candidates")
+                .is_none());
         }
     }
 
@@ -1310,6 +1926,65 @@ mod tests {
         let final_l: Vec<usize> = ps.get::<Vec<usize>>("final_layout").unwrap().clone();
         let u_log = extract_logical_unitary(&u_phys, 2, &initial, &final_l);
         assert!((unitary_fidelity(&u_orig, &u_log) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn shortest_path_fallback_drains_a_multi_page_dependency_chain() {
+        let mut circuit = Circuit::new(2, 0);
+        circuit.operations = vec![
+            Operation::Gate {
+                name: GateType::CX,
+                qubits: vec![0, 1],
+                params: vec![],
+            };
+            513
+        ];
+        let (gates, preds, _) = build_gate_graph(&circuit, false);
+        let backend = Backend::linear(5);
+        let dist = backend.shortest_path_matrix();
+        let initial = Layout::from_l2p(vec![4, 0], 5).unwrap();
+        let route = route_by_shortest_paths(&gates, &preds, &backend, &dist, &initial).unwrap();
+        assert_eq!(route.layout.logical_to_physical, vec![1, 0]);
+        assert_eq!(route.cumulative_cost, 3.0 * SWAP_COST);
+        assert_eq!(route.actions.len(), 3 + circuit.operations.len());
+        for (gate, action) in route.actions.iter().skip(3).enumerate() {
+            assert!(matches!(action, RoutingAction::ExecuteGate(i) if *i == gate));
+        }
+    }
+
+    #[test]
+    fn shortest_path_fallback_preserves_idle_sites_and_barrier_frames() {
+        let mut circuit = Circuit::new(2, 0);
+        circuit.operations = vec![
+            Operation::Gate {
+                name: GateType::CX,
+                qubits: vec![0, 1],
+                params: vec![],
+            },
+            Operation::Barrier { qubits: vec![0, 1] },
+            Operation::Gate {
+                name: GateType::H,
+                qubits: vec![0],
+                params: vec![],
+            },
+        ];
+        let mut properties = PropertySet::new();
+        properties.insert("sabre_initial_layout", vec![4usize, 0]);
+        properties.insert("routing_shortest_path_fallback", true);
+        let pass = default_pass(Backend::linear(5), 1, 1, 1);
+        let out = pass.try_run(&circuit, &mut properties).unwrap();
+        let initial = properties.get::<Vec<usize>>("initial_layout").unwrap();
+        let final_layout = properties.get::<Vec<usize>>("final_layout").unwrap();
+        assert_eq!(initial, &[4, 0]);
+        assert_eq!(final_layout, &[1, 0]);
+        assert_eq!(properties.get::<usize>("swaps_inserted"), Some(&3));
+        assert!(out
+            .operations
+            .iter()
+            .any(|op| matches!(op, Operation::Barrier { qubits } if qubits == &[1, 0])));
+        let expected = circuit_to_unitary(&circuit);
+        let actual = extract_logical_unitary(&circuit_to_unitary(&out), 2, initial, final_layout);
+        assert!((unitary_fidelity(&expected, &actual) - 1.0).abs() < 1e-9);
     }
 
     #[test]

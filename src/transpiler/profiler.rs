@@ -44,6 +44,22 @@ impl Pass for CircuitProfilerPass {
     }
 
     fn run(&self, circuit: &Circuit, property_set: &mut PropertySet) -> Circuit {
+        self.collect(circuit, property_set);
+        circuit.clone()
+    }
+
+    fn try_run_owned(
+        &self,
+        circuit: Circuit,
+        property_set: &mut PropertySet,
+    ) -> crate::error::Result<Circuit> {
+        self.collect(&circuit, property_set);
+        Ok(circuit)
+    }
+}
+
+impl CircuitProfilerPass {
+    fn collect(&self, circuit: &Circuit, property_set: &mut PropertySet) {
         let mut counts: HashMap<GateType, usize> = HashMap::new();
         let mut self_inverse = 0usize;
         let mut continuous_rotation = 0usize;
@@ -82,7 +98,5 @@ impl Pass for CircuitProfilerPass {
                 total_gates: circuit.operations.len(),
             },
         );
-
-        circuit.clone()
     }
 }

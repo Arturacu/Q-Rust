@@ -268,11 +268,36 @@ impl Backend {
         if n <= 1 {
             return true;
         }
-        for i in 0..n {
-            for j in 0..n {
-                if i != j && !self.is_adjacent(i, j) {
-                    return false;
+        // An undirected clique needs at least one edge per unordered pair.
+        // The public width can differ from the graph, even on a sparse device.
+        let minimum_edges = n as u128 * (n - 1) as u128 / 2;
+        if self.coupling_map.node_count() < n
+            || (self.coupling_map.edge_count() as u128) < minimum_edges
+        {
+            return false;
+        }
+        // Count each neighbor once per qubit, regardless of edge direction,
+        // multiplicity, self-loops or extra graph nodes outside the device.
+        let mut seen_from = vec![usize::MAX; n];
+        for qubit in 0..n {
+            seen_from[qubit] = qubit;
+            let mut count = 0;
+            for neighbor in self
+                .coupling_map
+                .neighbors_undirected(NodeIndex::new(qubit))
+            {
+                if let Some(mark) = seen_from.get_mut(neighbor.index()) {
+                    if *mark != qubit {
+                        *mark = qubit;
+                        count += 1;
+                        if count == n - 1 {
+                            break;
+                        }
+                    }
                 }
+            }
+            if count != n - 1 {
+                return false;
             }
         }
         true
@@ -350,6 +375,44 @@ mod tests {
         assert!(Backend::all_to_all(4).is_fully_connected());
         assert!(!Backend::linear(4).is_fully_connected());
         assert!(Backend::all_to_all(1).is_fully_connected());
+    }
+
+    #[test]
+    fn complete_topology_matches_pairwise_adjacency_on_directed_multigraphs() {
+        let arcs = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
+        for mask in 0u32..(1 << arcs.len()) {
+            let mut backend = Backend::new("mixed", 4);
+            for (bit, &(a, b)) in arcs.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    for _ in 0..2 {
+                        backend
+                            .coupling_map
+                            .add_edge(NodeIndex::new(a), NodeIndex::new(b), ());
+                    }
+                }
+            }
+            for wire in 0..4 {
+                backend
+                    .coupling_map
+                    .add_edge(NodeIndex::new(wire), NodeIndex::new(wire), ());
+                backend
+                    .coupling_map
+                    .add_edge(NodeIndex::new(3), NodeIndex::new(wire), ());
+            }
+            for width in 0..=5 {
+                backend.num_qubits = width;
+                let pairwise =
+                    (0..width).all(|a| (a + 1..width).all(|b| backend.is_adjacent(a, b)));
+                assert_eq!(
+                    backend.is_fully_connected(),
+                    pairwise,
+                    "mask={mask}, width={width}"
+                );
+            }
+        }
+        let mut sparse = Backend::linear(2);
+        sparse.num_qubits = usize::MAX;
+        assert!(!sparse.is_fully_connected());
     }
 
     #[test]

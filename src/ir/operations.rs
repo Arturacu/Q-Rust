@@ -43,7 +43,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    fn write_qasm<W: fmt::Write>(&self, w: &mut W) -> fmt::Result {
+    pub(super) fn write_qasm<W: fmt::Write>(&self, w: &mut W) -> fmt::Result {
         match self {
             Operation::Gate {
                 name,

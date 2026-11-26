@@ -16,6 +16,10 @@ use num_complex::Complex64;
 pub const CIRCUIT_ERROR_ALLOWANCE: f64 = 1e-9;
 pub(crate) const LOCAL_REWRITE_LIMIT: f64 = 1e-12;
 const KEY: &str = "numerical_budget";
+const LATE_FUSION_PRIORITY: &str = "numerical_late_fusion_priority";
+/// Keep the original total allowance; defer three quarters of it to the
+/// dependency-local cleanup which can replace a whole run in one operation.
+const ORDINARY_ALLOWANCE_WITH_LATE_FUSION: f64 = CIRCUIT_ERROR_ALLOWANCE / 4.0;
 
 /// Cumulative numerical replacements across passes and both pipeline stages.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,12 +31,6 @@ pub struct NumericalBudget {
     pub charged_error: f64,
 }
 
-pub(crate) fn transfer(source: &mut PropertySet, destination: &mut PropertySet) {
-    if let Some(budget) = source.remove::<NumericalBudget>(KEY) {
-        destination.insert(KEY, *budget);
-    }
-}
-
 pub(crate) fn snapshot(properties: &PropertySet) -> NumericalBudget {
     properties
         .get::<NumericalBudget>(KEY)
@@ -40,11 +38,68 @@ pub(crate) fn snapshot(properties: &PropertySet) -> NumericalBudget {
         .unwrap_or_default()
 }
 
+/// Fork the common-prefix ledger for an alternative compilation. Each branch
+/// starts with the same spent budget; only the selected branch is reported.
+pub(crate) fn fork(source: &PropertySet, destination: &mut PropertySet) {
+    destination.insert(KEY, snapshot(source));
+    destination.remove::<bool>(LATE_FUSION_PRIORITY);
+    if late_fusion_is_prioritized(source) {
+        prioritize_late_fusion(destination);
+    }
+}
+
+/// Opt-in allocation for an already admitted sparse route. This does not
+/// restore spent budget, reduce rounding charges, or change any tolerance.
+pub(crate) fn prioritize_late_fusion(properties: &mut PropertySet) {
+    properties.insert(LATE_FUSION_PRIORITY, true);
+}
+
+pub(crate) fn late_fusion_is_prioritized(properties: &PropertySet) -> bool {
+    properties.get::<bool>(LATE_FUSION_PRIORITY) == Some(&true)
+}
+
 pub(crate) fn reserve(
     properties: &mut PropertySet,
     residual: f64,
     local_limit: f64,
     evaluated_operations: usize,
+) -> bool {
+    let allowance = if late_fusion_is_prioritized(properties) {
+        ORDINARY_ALLOWANCE_WITH_LATE_FUSION
+    } else {
+        CIRCUIT_ERROR_ALLOWANCE
+    };
+    reserve_with_allowance(
+        properties,
+        residual,
+        local_limit,
+        evaluated_operations,
+        allowance,
+    )
+}
+
+/// The final local-run pass may use the held-back portion of the same ledger.
+pub(crate) fn reserve_late_fusion(
+    properties: &mut PropertySet,
+    residual: f64,
+    local_limit: f64,
+    evaluated_operations: usize,
+) -> bool {
+    reserve_with_allowance(
+        properties,
+        residual,
+        local_limit,
+        evaluated_operations,
+        CIRCUIT_ERROR_ALLOWANCE,
+    )
+}
+
+fn reserve_with_allowance(
+    properties: &mut PropertySet,
+    residual: f64,
+    local_limit: f64,
+    evaluated_operations: usize,
+    allowance: f64,
 ) -> bool {
     let mut budget = snapshot(properties);
     let guard = 32.0 * f64::EPSILON * evaluated_operations.max(1) as f64;
@@ -54,7 +109,7 @@ pub(crate) fn reserve(
         && residual >= 0.0
         && residual <= local_limit
         && next.is_finite()
-        && next <= CIRCUIT_ERROR_ALLOWANCE;
+        && next <= allowance;
     if accept {
         budget.accepted += 1;
         budget.residual_sum += residual;
@@ -156,6 +211,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_fusion_priority_reserves_allowance_without_increasing_total() {
+        let mut properties = PropertySet::new();
+        prioritize_late_fusion(&mut properties);
+        assert!(reserve(&mut properties, 1e-10, 1e-10, 1));
+        assert!(reserve(&mut properties, 1e-10, 1e-10, 1));
+        assert!(!reserve(&mut properties, 1e-10, 1e-10, 1));
+        let before = snapshot(&properties);
+        for _ in 0..7 {
+            assert!(reserve_late_fusion(&mut properties, 1e-10, 1e-10, 1));
+        }
+        assert!(!reserve_late_fusion(&mut properties, 1e-10, 1e-10, 1));
+        let after = snapshot(&properties);
+        assert!(after.charged_error < CIRCUIT_ERROR_ALLOWANCE);
+        assert_eq!(after.accepted, before.accepted + 7);
+        assert_eq!(after.rejected, before.rejected + 1);
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(!reserve_late_fusion(&mut properties, bad, 1e-10, 1));
+        }
+        assert!(!reserve_late_fusion(&mut properties, 2e-12, 1e-12, 1));
+    }
+
+    #[test]
+    fn late_fusion_priority_is_forked_and_never_resets_spending() {
+        let mut prefix = PropertySet::new();
+        assert!(reserve(&mut prefix, 4e-10, 4e-10, 1));
+        let spent = snapshot(&prefix);
+        prioritize_late_fusion(&mut prefix);
+        assert_eq!(snapshot(&prefix), spent);
+        assert!(!reserve(&mut prefix, 0.0, 1e-12, 1));
+        let mut branch = PropertySet::new();
+        fork(&prefix, &mut branch);
+        assert!(late_fusion_is_prioritized(&branch));
+        assert_eq!(snapshot(&prefix), snapshot(&branch));
+        assert!(reserve_late_fusion(&mut branch, 0.0, 1e-12, 1));
+        assert_eq!(snapshot(&prefix).charged_error, spent.charged_error);
+        assert!(snapshot(&branch).charged_error > spent.charged_error);
+        fork(&PropertySet::new(), &mut branch);
+        assert!(!late_fusion_is_prioritized(&branch));
+        assert_eq!(snapshot(&branch), NumericalBudget::default());
+    }
+
+    #[test]
     fn allowance_is_shared_and_nonfinite_or_exhausted_requests_fail_closed() {
         let mut properties = PropertySet::new();
         for _ in 0..9 {
@@ -167,8 +264,52 @@ mod tests {
         }
         let mut lower = PropertySet::new();
         let before = snapshot(&properties);
-        transfer(&mut properties, &mut lower);
+        fork(&properties, &mut lower);
         assert_eq!(snapshot(&lower), before);
+        assert_eq!(snapshot(&properties), before);
         assert!(!reserve(&mut lower, 1e-10, 1e-10, 1));
+    }
+
+    #[test]
+    fn alternative_branches_retain_prefix_spending_without_sharing_new_debits() {
+        let mut prefix = PropertySet::new();
+        for _ in 0..8 {
+            assert!(reserve(&mut prefix, 1e-10, 1e-10, 1));
+        }
+        let common = snapshot(&prefix);
+        let mut first = PropertySet::new();
+        let mut second = PropertySet::new();
+        fork(&prefix, &mut first);
+        fork(&prefix, &mut second);
+        assert_eq!(snapshot(&prefix), common);
+        assert_eq!(snapshot(&first), common);
+        assert_eq!(snapshot(&second), common);
+
+        assert!(reserve(&mut first, 1e-10, 1e-10, 1));
+        assert!(!reserve(&mut first, 1e-10, 1e-10, 1));
+        assert_eq!(snapshot(&first).accepted, common.accepted + 1);
+        assert_eq!(snapshot(&first).rejected, common.rejected + 1);
+        // Trying and rejecting the first branch cannot spend the second
+        // branch's allowance, or reset the common prefix's earlier charge.
+        assert_eq!(snapshot(&second), common);
+        assert!(reserve(&mut second, 1e-10, 1e-10, 1));
+        assert!(!reserve(&mut second, 1e-10, 1e-10, 1));
+        assert_eq!(snapshot(&first), snapshot(&second));
+        assert_eq!(snapshot(&prefix), common);
+    }
+
+    #[test]
+    fn fork_replaces_only_the_destination_budget_even_for_an_unspent_prefix() {
+        let prefix = PropertySet::new();
+        let mut destination = PropertySet::new();
+        destination.insert("initial_layout", vec![2usize, 0, 1]);
+        assert!(reserve(&mut destination, 1e-10, 1e-10, 1));
+        fork(&prefix, &mut destination);
+        assert_eq!(snapshot(&destination), NumericalBudget::default());
+        assert_eq!(
+            destination.get::<Vec<usize>>("initial_layout"),
+            Some(&vec![2, 0, 1])
+        );
+        assert!(prefix.get::<NumericalBudget>(KEY).is_none());
     }
 }
