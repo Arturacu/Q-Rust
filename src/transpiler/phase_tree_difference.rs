@@ -6,6 +6,7 @@
 use super::candidate_selection::output_cost;
 use super::phase_tree::order_dense_stars;
 use super::phase_tree_encoding::local_rotation;
+use super::phase_tree_line::physical_path;
 use super::report::PhaseTreeDepthChoice;
 use crate::backend::Backend;
 use crate::ir::{Circuit, GateType, Operation};
@@ -279,7 +280,14 @@ pub(super) fn route_sparse_phases(
     backend: &Backend,
     phases: &super::phase_tree_encoding::DensePhases,
 ) -> Option<Routed> {
-    let middle = center(backend)?;
+    let middle = if backend.num_qubits > 256 {
+        // A reciprocal line has one or two centers. Their total distances
+        // also agree when there are two, so reuse center's site-label tie-break.
+        let path = physical_path(backend)?;
+        path[(path.len() - 1) / 2].min(path[path.len() / 2])
+    } else {
+        center(backend)?
+    };
     [0, middle]
         .into_iter()
         .enumerate()

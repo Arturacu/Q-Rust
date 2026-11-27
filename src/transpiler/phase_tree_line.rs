@@ -16,7 +16,7 @@ pub(super) struct LineRoute {
     pub cx_count: usize,
 }
 
-fn physical_path(backend: &Backend) -> Option<Vec<usize>> {
+pub(super) fn physical_path(backend: &Backend) -> Option<Vec<usize>> {
     let n = backend.num_qubits;
     if n < 3
         || backend.coupling_map.node_count() != n

@@ -14,6 +14,8 @@ use super::TranspilerConfig;
 use crate::ir::{Circuit, GateType, Operation};
 use std::f64::consts::{FRAC_PI_2, PI};
 
+const MAX_WIDTH: usize = 512;
+
 /// Charge the analytic marker substitutions before the ordinary lowering.
 /// For binary64 constants, |PI - pi| < 2^-52 and
 /// |FRAC_PI_2 - pi/2| < 2^-53. A U(theta, phi, lambda) perturbation is at most
@@ -26,7 +28,7 @@ fn reserve_marker_normalization(
     native_markers: usize,
     twine_markers: usize,
 ) -> bool {
-    if native_markers > 256 || twine_markers > 256 {
+    if native_markers > MAX_WIDTH || twine_markers > MAX_WIDTH {
         return false;
     }
     let units = 2 * native_markers + 4 * twine_markers;
@@ -118,7 +120,7 @@ fn ordered_phases(circuit: &Circuit) -> Option<DensePhases> {
 pub(super) fn try_admit(source: &Circuit, config: &TranspilerConfig) -> Option<Admission> {
     let backend = config.backend.as_ref()?;
     let width = source.num_qubits;
-    if !(3..=256).contains(&width)
+    if !(3..=MAX_WIDTH).contains(&width)
         || width != backend.num_qubits
         || backend.coupling_map.edge_count() > 8 * width
         || !config.routing_search.elide_output_permutations
@@ -329,6 +331,49 @@ mod tests {
             );
             assert!(unitary_fidelity(&lowered, &expected) > 1.0 - 1e-12);
         }
+    }
+
+    #[test]
+    fn preserves_encoded_dense_network_on_a_relabelled_bidirectional_line() {
+        let source = network(5, true);
+        let mut config = settings();
+        let mut backend = Backend::new("six-site line", 6);
+        let path = [2, 0, 4, 1, 5, 3];
+        backend.set_coupling_map(
+            path.windows(2)
+                .flat_map(|edge| [(edge[0], edge[1]), (edge[1], edge[0])]),
+        );
+        config.backend = Some(backend.clone());
+        config.phase_tree_routing = false;
+        config.phase_tree_parity_twine = true;
+        let (output, report) = transpile_with_report(&source, Some(config)).unwrap();
+        assert_eq!(report.phase_tree_parity_twine_pairs, Some(15));
+        assert!(output.operations.iter().all(|op| match op.qubits() {
+            [a, b] => backend.has_directed_edge(*a, *b),
+            [..] => true,
+        }));
+        let cnot_count = output
+            .operations
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Operation::Gate {
+                        name: GateType::CX,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert!(cnot_count <= 2 * 15 + 5);
+        let actual = extract_logical_unitary(
+            &circuit_to_unitary(&output),
+            6,
+            &report.initial_layout.unwrap(),
+            &report.final_layout.unwrap(),
+        );
+        let expected = circuit_to_unitary(&source);
+        assert!(unitary_fidelity(&actual, &expected) > 1.0 - 1e-12);
     }
 
     #[test]

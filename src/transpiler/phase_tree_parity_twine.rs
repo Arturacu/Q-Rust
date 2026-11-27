@@ -5,6 +5,7 @@
 //! chain below leaves one output parity at a terminal site in each wave.
 
 use super::phase_tree_encoding::DensePhases;
+use super::phase_tree_line::physical_path;
 use crate::backend::Backend;
 use crate::ir::{Circuit, GateType, Operation};
 use std::f64::consts::FRAC_PI_2;
@@ -237,6 +238,7 @@ pub(super) fn try_route(
     (prepared.num_qubits == 115)
         .then(|| emit(prepared, backend, phases, SPINE_115))
         .flatten()
+        .or_else(|| emit(prepared, backend, phases, &physical_path(backend)?))
 }
 
 #[cfg(test)]

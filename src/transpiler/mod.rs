@@ -125,9 +125,11 @@ pub struct TranspilerConfig {
     /// Try exact parity-tree routing on structured controlled-phase circuits.
     /// This is experimental, opt-in, and falls back to the configured router.
     pub phase_tree_routing: bool,
-    /// Use a centered parity tree for ordered U-basis Fourier phase networks.
+    /// Route ordered U-basis Fourier phase networks before the general optimizer.
+    /// An unrecognized circuit falls through to the configured general route.
     pub phase_tree_native_qft: bool,
-    /// Route a full-angle Fourier network using Parity Twine on the supported heavy-hex topology.
+    /// Route a dense Fourier phase network using Parity Twine on a reciprocal
+    /// line or the supported heavy-hex topology.
     pub phase_tree_parity_twine: bool,
     /// Offer a persistent edge-difference encoding on admitted dense RZ phase networks.
     pub phase_tree_difference: bool,
@@ -708,13 +710,16 @@ fn resolved_target_basis(config: &TranspilerConfig) -> Option<HashSet<String>> {
     })
 }
 
-fn phase_tree_enabled(config: &TranspilerConfig) -> bool {
-    config.phase_tree_routing
-        && config.backend.is_some()
+fn phase_tree_context_supported(config: &TranspilerConfig) -> bool {
+    config.backend.is_some()
         && config.optimization_level >= 3
         && config.decompose_basis
         && resolved_target_basis(config)
             .is_some_and(|basis| basis.len() == 2 && basis.contains("u") && basis.contains("cx"))
+}
+
+fn phase_tree_enabled(config: &TranspilerConfig) -> bool {
+    config.phase_tree_routing && phase_tree_context_supported(config)
 }
 
 struct PhaseTreeAttempt {
@@ -915,11 +920,6 @@ pub(crate) fn validate_static_semantics(circuit: &Circuit) -> Result<()> {
 fn validate_input(circuit: &Circuit, config: &TranspilerConfig) -> Result<()> {
     validate_circuit_structure(circuit)?;
     validate_static_semantics(circuit)?;
-    if config.phase_tree_native_qft && !config.phase_tree_routing {
-        return Err(QRustError::Unsupported(
-            "phase_tree_native_qft requires phase_tree_routing".into(),
-        ));
-    }
     if config.phase_tree_parity_twine && !config.phase_tree_native_qft {
         return Err(QRustError::Unsupported(
             "phase_tree_parity_twine requires phase_tree_native_qft".into(),
@@ -2009,7 +2009,10 @@ fn compile_prefix(
     profile_optimization: bool,
     diagnostics: &mut Vec<PassDiagnostic>,
 ) -> Result<(Circuit, property_set::PropertySet, LoweredCandidate)> {
-    if config.phase_tree_native_qft && phase_tree_enabled(config) && config.recover_phase_gadgets {
+    if config.phase_tree_native_qft
+        && config.recover_phase_gadgets
+        && phase_tree_context_supported(config)
+    {
         let started = profile_optimization.then(std::time::Instant::now);
         let admission = phase_tree_native_qft::try_admit(prefix, config);
         if let Some(started) = started {

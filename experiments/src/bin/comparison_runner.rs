@@ -995,10 +995,8 @@ mod tests {
         assert!(compile_one(&input)
             .unwrap_err()
             .contains("requires phase_tree_native_qft"));
-        input["phase_tree_routing"] = json!(true);
+        let baseline = compile_one(&request()).unwrap();
         input["phase_tree_native_qft"] = json!(true);
-        input["phase_tree_parity_twine"] = json!(false);
-        let baseline = compile_one(&input).unwrap();
         input["phase_tree_parity_twine"] = json!(true);
         let fallback = compile_one(&input).unwrap();
         assert_eq!(fallback["effective_phase_tree_parity_twine"], true);
