@@ -77,6 +77,8 @@ fn compile_one(request: &Value) -> Result<Value, String> {
         "capture_layered_matching_line",
         "phase_tree_routing",
         "phase_tree_native_qft",
+        "structured_walk",
+        "structured_grover",
         "phase_tree_parity_twine",
         "phase_tree_skip_numeric_blocks",
         "phase_tree_difference",
@@ -191,6 +193,8 @@ fn compile_one(request: &Value) -> Result<Value, String> {
         )
         .phase_tree_routing(request["phase_tree_routing"].as_bool().unwrap_or(false))
         .phase_tree_native_qft(request["phase_tree_native_qft"].as_bool().unwrap_or(false))
+        .structured_walk(request["structured_walk"].as_bool().unwrap_or(false))
+        .structured_grover(request["structured_grover"].as_bool().unwrap_or(false))
         .phase_tree_parity_twine(
             request["phase_tree_parity_twine"]
                 .as_bool()
@@ -456,6 +460,14 @@ fn compile_one(request: &Value) -> Result<Value, String> {
     if let Some(enabled) = request["phase_tree_native_qft"].as_bool() {
         result["effective_phase_tree_native_qft"] = json!(enabled);
         result["phase_tree_native_qft_selected"] = json!(report.phase_tree_native_qft_selected);
+    }
+    if let Some(enabled) = request["structured_walk"].as_bool() {
+        result["effective_structured_walk"] = json!(enabled);
+        result["structured_walk_steps"] = json!(report.structured_walk_steps);
+    }
+    if let Some(enabled) = request["structured_grover"].as_bool() {
+        result["effective_structured_grover"] = json!(enabled);
+        result["structured_grover_iterations"] = json!(report.structured_grover_iterations);
     }
     if let Some(enabled) = request["phase_tree_parity_twine"].as_bool() {
         result["effective_phase_tree_parity_twine"] = json!(enabled);

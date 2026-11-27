@@ -214,6 +214,9 @@ pub struct TranspilationReport {
     pub phase_tree_selected: bool,
     /// The selected route used the native-spelling Fourier recognizer.
     pub phase_tree_native_qft_selected: bool,
+    /// Number of recovered steps when the exact coined-walk route is selected.
+    pub structured_walk_steps: Option<usize>,
+    pub structured_grover_iterations: Option<usize>,
     /// Number of exact controlled phases covered by a selected Parity Twine route.
     pub phase_tree_parity_twine_pairs: Option<usize>,
     /// Raw CNOT count if the line crossing schedule won the depth comparison.

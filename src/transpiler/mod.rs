@@ -31,6 +31,8 @@ pub mod report;
 pub mod routing;
 mod routing_counts;
 mod routing_lookahead;
+mod structured_grover;
+mod structured_walk;
 mod swap_scoring;
 pub mod synthesis;
 pub mod target_basis;
@@ -131,6 +133,11 @@ pub struct TranspilerConfig {
     /// Route a dense Fourier phase network using Parity Twine on a reciprocal
     /// line or the supported heavy-hex topology.
     pub phase_tree_parity_twine: bool,
+    /// Recover an exact flattened coined walk and synthesize its Fourier form.
+    /// This opt-in fast path supports complete and bidirectional line targets.
+    pub structured_walk: bool,
+    /// Compress a verified pair of repeated Grover reflections without ancillas.
+    pub structured_grover: bool,
     /// Offer a persistent edge-difference encoding on admitted dense RZ phase networks.
     pub phase_tree_difference: bool,
     /// Compare one center-rooted, depth-prioritized tree to the ordinary difference encoding.
@@ -224,6 +231,8 @@ impl Default for TranspilerConfig {
             phase_tree_routing: false,
             phase_tree_native_qft: false,
             phase_tree_parity_twine: false,
+            structured_walk: false,
+            structured_grover: false,
             phase_tree_difference: false,
             phase_tree_difference_depth: false,
             phase_tree_line_schedule: false,
@@ -272,6 +281,8 @@ pub struct TranspilerConfigBuilder {
     phase_tree_routing: bool,
     phase_tree_native_qft: bool,
     phase_tree_parity_twine: bool,
+    structured_walk: bool,
+    structured_grover: bool,
     phase_tree_difference: bool,
     phase_tree_difference_depth: bool,
     phase_tree_line_schedule: bool,
@@ -361,6 +372,17 @@ impl TranspilerConfigBuilder {
 
     pub fn phase_tree_parity_twine(mut self, enabled: bool) -> Self {
         self.phase_tree_parity_twine = enabled;
+        self
+    }
+
+    /// Try exact Fourier synthesis of supported coined walks.
+    pub fn structured_walk(mut self, enabled: bool) -> Self {
+        self.structured_walk = enabled;
+        self
+    }
+
+    pub fn structured_grover(mut self, enabled: bool) -> Self {
+        self.structured_grover = enabled;
         self
     }
 
@@ -486,6 +508,8 @@ impl TranspilerConfigBuilder {
             phase_tree_routing: self.phase_tree_routing,
             phase_tree_native_qft: self.phase_tree_native_qft,
             phase_tree_parity_twine: self.phase_tree_parity_twine,
+            structured_walk: self.structured_walk,
+            structured_grover: self.structured_grover,
             phase_tree_difference: self.phase_tree_difference,
             phase_tree_difference_depth: self.phase_tree_difference_depth,
             phase_tree_line_schedule: self.phase_tree_line_schedule,
@@ -2007,6 +2031,18 @@ fn finish_compilation_with_reuse(
     Ok(candidates.swap_remove(best))
 }
 
+fn bypassed_phase_recovery() -> property_set::PropertySet {
+    let mut properties = property_set::PropertySet::new();
+    for counter in [
+        "phase_gadgets_recovered",
+        "phase_gadgets_recovered_z_core",
+        "phase_gadgets_recovered_x_core",
+    ] {
+        properties.insert(counter, 0usize);
+    }
+    properties
+}
+
 /// Both public entry points use the same admission, fallback, and final
 /// lowering. An unsuccessful structural probe leaves the regular optimizer
 /// its original input and numerical ledger.
@@ -2017,6 +2053,82 @@ fn compile_prefix(
     profile_optimization: bool,
     diagnostics: &mut Vec<PassDiagnostic>,
 ) -> Result<(Circuit, property_set::PropertySet, LoweredCandidate)> {
+    if config.structured_grover && config.optimization_level >= 3 && config.decompose_basis {
+        let started = profile_optimization.then(std::time::Instant::now);
+        let admission = config
+            .backend
+            .as_ref()
+            .and_then(|backend| structured_grover::try_admit(prefix, backend));
+        if let Some(started) = started {
+            diagnostics.push(PassDiagnostic {
+                elapsed_ns: started.elapsed().as_nanos() as u64,
+                layout_route_evaluations: Some(0),
+                output: StageSnapshot::capture(
+                    "StructuredGroverAdmission",
+                    admission.as_ref().map_or(prefix, |a| &a.0),
+                ),
+            });
+        }
+        if let Some((optimized, routed, properties)) = admission {
+            let mark = diagnostics.len();
+            match lower_candidate(
+                &routed,
+                properties,
+                config,
+                terminal,
+                "structured-grover",
+                diagnostics,
+            ) {
+                Ok(selected) => {
+                    return Ok((optimized, bypassed_phase_recovery(), selected));
+                }
+                Err(error) => {
+                    diagnostics.truncate(mark);
+                    warn_diagnostic(format_args!("discarded structured Grover route: {error}"));
+                }
+            }
+        }
+    }
+    if config.structured_walk
+        && config.optimization_level >= 3
+        && config.decompose_basis
+        && config.routing_search.elide_output_permutations
+    {
+        let started = profile_optimization.then(std::time::Instant::now);
+        let admission = config
+            .backend
+            .as_ref()
+            .and_then(|backend| structured_walk::try_admit(prefix, backend));
+        if let Some(started) = started {
+            diagnostics.push(PassDiagnostic {
+                elapsed_ns: started.elapsed().as_nanos() as u64,
+                layout_route_evaluations: Some(0),
+                output: StageSnapshot::capture(
+                    "StructuredWalkAdmission",
+                    admission.as_ref().map_or(prefix, |a| &a.0),
+                ),
+            });
+        }
+        if let Some((routed, properties)) = admission {
+            let mark = diagnostics.len();
+            match lower_candidate(
+                &routed,
+                properties,
+                config,
+                terminal,
+                "structured-walk",
+                diagnostics,
+            ) {
+                Ok(selected) => {
+                    return Ok((prefix.clone(), bypassed_phase_recovery(), selected));
+                }
+                Err(error) => {
+                    diagnostics.truncate(mark);
+                    warn_diagnostic(format_args!("discarded structured walk route: {error}"));
+                }
+            }
+        }
+    }
     if config.phase_tree_native_qft
         && config.recover_phase_gadgets
         && phase_tree_context_supported(config)
@@ -2665,6 +2777,14 @@ pub fn transpile_with_report(
         .properties
         .get::<bool>("phase_tree_native_qft_selected")
         == Some(&true);
+    report.structured_walk_steps = selected
+        .properties
+        .get::<usize>("structured_walk_steps")
+        .copied();
+    report.structured_grover_iterations = selected
+        .properties
+        .get::<usize>("structured_grover_iterations")
+        .copied();
     report.phase_tree_parity_twine_pairs = selected
         .properties
         .get::<usize>("phase_tree_parity_twine_pairs")

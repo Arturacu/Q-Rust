@@ -78,6 +78,25 @@ pub(crate) fn reserve(
     )
 }
 
+/// Account for a sum of analytic rotation perturbations in units of binary64
+/// epsilon, using the same local limit and the same cumulative allowance.
+pub(super) fn reserve_rotation_units(properties: &mut PropertySet, mut remaining: usize) -> bool {
+    let batch_size = (LOCAL_REWRITE_LIMIT / f64::EPSILON) as usize;
+    while remaining > 0 {
+        let size = remaining.min(batch_size);
+        if !reserve(
+            properties,
+            size as f64 * f64::EPSILON,
+            LOCAL_REWRITE_LIMIT,
+            0,
+        ) {
+            return false;
+        }
+        remaining -= size;
+    }
+    true
+}
+
 /// The final local-run pass may use the held-back portion of the same ledger.
 pub(crate) fn reserve_late_fusion(
     properties: &mut PropertySet,
