@@ -197,9 +197,10 @@ fn actual_115_topology_retains_every_signed_phase_and_maps_terminal_readout() {
 }
 
 #[test]
-fn unsupported_width_and_disabled_option_retain_native_qft_fallback() {
-    let (source, _) = network(3, false);
-    let target = Backend::linear(3);
+fn unsupported_topology_and_disabled_option_retain_native_qft_fallback() {
+    let (source, _) = network(4, false);
+    let mut target = Backend::new("four-site star", 4);
+    target.set_coupling_map((1..4).flat_map(|site| [(0, site), (site, 0)]));
     let (enabled, report) =
         transpile_with_report(&source, Some(config(target.clone(), true))).unwrap();
     let (disabled, baseline) = transpile_with_report(&source, Some(config(target, false))).unwrap();

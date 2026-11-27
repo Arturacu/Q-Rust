@@ -393,16 +393,29 @@ is emitted.
 At optimization level 3 with a `{u, cx}` target basis, the Fourier router can
 recognize an ordered forward quantum Fourier transform and emit its controlled
 phases directly on the coupling graph. Enable it with
-`phase_tree_routing(true)` and `phase_tree_native_qft(true)` on the configuration
-builder.
+`phase_tree_native_qft(true)` on the configuration builder. The more general
+phase-tree fallback can be enabled separately with `phase_tree_routing(true)`.
 
-For a full-angle transform on the supported 115-site heavy-hex topology,
-`phase_tree_parity_twine(true)` adds the schedule of
+For full-angle transforms on a bidirectional line or the supported 115-site
+heavy-hex topology, `phase_tree_parity_twine(true)` adds the schedule of
 [Dreier et al.](https://arxiv.org/abs/2501.14020). This option is off by default.
 The router checks the required bidirectional edges before using the fixed
 spine. If that schedule is unavailable, routing continues with the existing
 alternatives. Use the initial and final layouts from `transpile_with_report`
 when checking the routed circuit.
+
+### Structured walk and Grover synthesis
+
+At optimization level 3, `structured_walk(true)` and `structured_grover(true)`
+enable recognition of supported flattened coined walks and repeated Grover
+reflections. Both use exact gate-pattern admission on complete or bidirectional
+line targets. A nonmatching input uses the ordinary pipeline. The walk route
+requires output wire permutations to be enabled.
+
+The optional `shared-fredkin-placement` Cargo feature selects a deterministic
+initial placement for recognized shared-control Fredkin chains on a line. See
+[Structured gate templates](scripts/STRUCTURED_TABLES.md) for the gate table
+formats and regeneration command.
 
 ### Custom pass pipelines
 
