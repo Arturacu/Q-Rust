@@ -15,7 +15,7 @@
 //! Default is `Static(0.5)` for backward compatibility with existing tests.
 
 use super::routing_counts::DependencyCounts;
-use super::routing_lookahead::{block_tails, LookaheadScratch};
+use super::routing_lookahead::{block_tails, CachedRoutingLookahead};
 use super::swap_scoring::{Heuristic, SwapScores};
 use crate::backend::Backend;
 use crate::error::{QRustError, Result};
@@ -428,7 +428,7 @@ fn beam_sabre_forward(
         SearchOutput::Circuit { .. } => Some(Vec::new()),
     });
     let mut beams = vec![Beam::new(initial_layout.clone(), preds, gates.len())];
-    let mut lookahead = LookaheadScratch::new(gates.len());
+    let mut lookahead = CachedRoutingLookahead::new(gates, lookahead_size, block_tails);
     let mut swap_scores = SwapScores::new(backend);
     let mut scored = Vec::new();
     let mut new_beams = Vec::new();
@@ -457,13 +457,8 @@ fn beam_sabre_forward(
             if beam.stuck_swaps + 1 >= 3 * backend.num_qubits {
                 continue;
             }
-            let extended = lookahead.routing_layer(
-                &beam.front_layer,
-                gates,
-                |gate| beam.remaining_deps.get(gate),
-                lookahead_size,
-                block_tails,
-            );
+            let extended =
+                lookahead.routing_layer(&beam.front_layer, |gate| beam.remaining_deps.get(gate));
             swap_scores.update(
                 &beam.layout,
                 &beam.front_layer,
@@ -1279,6 +1274,7 @@ mod tests {
     use super::*;
     use crate::ir::{Circuit, GateType, Operation};
     use crate::simulator::{circuit_to_unitary, extract_logical_unitary, unitary_fidelity};
+    use crate::transpiler::routing_lookahead::LookaheadScratch;
 
     fn default_pass(backend: Backend, beam: usize, branch: usize, bidir: usize) -> BeamSabrePass {
         BeamSabrePass {

@@ -1,6 +1,7 @@
 //! Scratch space for simulating a bounded number of future routing decisions.
 
 use super::routing::TwoQGate;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 /// Scoring may jump to the end of an uninterrupted same-pair chain. The gate
 /// and dependency arrays used by execution stay intact. Forward and reversed
@@ -117,9 +118,84 @@ impl LookaheadScratch {
     }
 }
 
+const CACHE_SLOTS: usize = 32;
+const MAX_CACHED_FRONTIER: usize = 128;
+const MAX_CACHED_LAYER: usize = 64;
+
+#[derive(Default)]
+struct CachedLayer {
+    front: Vec<usize>,
+    extended: Vec<usize>,
+}
+
+/// SWAPs can change a beam's layout without changing the ordered ready gates.
+/// On a fixed DAG the ready gates determine every remaining dependency count,
+/// so such beams share the same extended layer. Keep the order in the key to
+/// preserve both traversal order and the order of the floating-point sums.
+pub(super) struct CachedRoutingLookahead<'a> {
+    gates: &'a [TwoQGate],
+    tails: &'a [usize],
+    limit: usize,
+    scratch: LookaheadScratch,
+    entries: [CachedLayer; CACHE_SLOTS],
+}
+
+impl<'a> CachedRoutingLookahead<'a> {
+    pub(super) fn new(gates: &'a [TwoQGate], limit: usize, tails: &'a [usize]) -> Self {
+        Self {
+            gates,
+            tails,
+            limit,
+            scratch: LookaheadScratch::new(gates.len()),
+            entries: std::array::from_fn(|_| CachedLayer::default()),
+        }
+    }
+
+    pub(super) fn routing_layer(
+        &mut self,
+        front: &[usize],
+        remaining: impl Fn(usize) -> usize,
+    ) -> &[usize] {
+        if front.is_empty() || front.len() > MAX_CACHED_FRONTIER || self.limit > MAX_CACHED_LAYER {
+            return self
+                .scratch
+                .routing_layer(front, self.gates, remaining, self.limit, self.tails);
+        }
+
+        // Sample the key to choose a slot cheaply. Compare the full key so
+        // even a collision between frontiers in the same beam is harmless.
+        let mut hasher = DefaultHasher::new();
+        (
+            front.len(),
+            front[0],
+            front[front.len() / 2],
+            front[front.len() - 1],
+        )
+            .hash(&mut hasher);
+        let entry = &mut self.entries[(hasher.finish() as usize) % CACHE_SLOTS];
+        if entry.front == front {
+            return &entry.extended;
+        }
+
+        let extended = self
+            .scratch
+            .routing_layer(front, self.gates, remaining, self.limit, self.tails);
+        if extended.len() > MAX_CACHED_LAYER {
+            return extended;
+        }
+        entry.front.clear();
+        entry.front.reserve_exact(front.len());
+        entry.front.extend_from_slice(front);
+        entry.extended.clear();
+        entry.extended.reserve_exact(extended.len());
+        entry.extended.extend_from_slice(extended);
+        &entry.extended
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LookaheadScratch;
+    use super::{CachedRoutingLookahead, LookaheadScratch, TwoQGate};
 
     #[test]
     fn lookahead_tracks_shared_successors_and_resets_between_frontiers() {
@@ -151,5 +227,45 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn cached_layer_checks_the_full_ordered_frontier() {
+        let graph = [
+            vec![7],
+            vec![5],
+            vec![8],
+            vec![9],
+            vec![10],
+            vec![6],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        ];
+        let gates: Vec<_> = graph
+            .into_iter()
+            .enumerate()
+            .map(|(index, successors)| TwoQGate {
+                circuit_index: index,
+                logical_qubits: [0, 1],
+                successors,
+            })
+            .collect();
+        let mut cache = CachedRoutingLookahead::new(&gates, 4, &[]);
+        let initial = [0, 1, 2, 3, 4];
+        let advanced = [0, 5, 2, 3, 4];
+        let reordered = [5, 0, 2, 3, 4];
+
+        assert_eq!(cache.routing_layer(&initial, |_| 1), [7, 5, 8, 9]);
+        assert_eq!(
+            cache.routing_layer(&initial, |_| panic!("the layer should be cached")),
+            [7, 5, 8, 9]
+        );
+        // The slot hash samples the same positions for these two frontiers.
+        assert_eq!(cache.routing_layer(&advanced, |_| 1), [7, 6, 8, 9]);
+        assert_eq!(cache.routing_layer(&reordered, |_| 1), [6, 7, 8, 9]);
+        assert_eq!(cache.routing_layer(&initial, |_| 1), [7, 5, 8, 9]);
     }
 }
