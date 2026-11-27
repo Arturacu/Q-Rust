@@ -38,6 +38,8 @@ default = []
 # Derive `Serialize` / `Deserialize` on all IR types
 # (`Circuit`, `Operation`, `GateType`, `ClassicalCondition`, etc.).
 serde-ir = []
+# Opt-in deterministic placement for an exactly recognized controlled-SWAP chain.
+shared-fredkin-placement = []
 
 [dependencies]
 nalgebra = "0.34.1"

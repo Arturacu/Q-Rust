@@ -31,6 +31,98 @@ fn pred_counts(gates: &[TwoQGate]) -> Vec<usize> {
 
 const SWAP_COST: f64 = 3.0;
 
+pub(super) const FREDKIN_LAYOUT: &str = "shared_fredkin_placement";
+
+/// Place disjoint target pairs consecutively around their shared control.
+/// Only admit a complete, exactly encoded chain on the canonical bidirectional
+/// line. Routing and native lowering still operate on the original gates.
+pub(super) fn shared_fredkin_placement(circuit: &Circuit, backend: &Backend) -> Option<Vec<usize>> {
+    use GateType::{Tdg, CX, H, T};
+
+    const BLOCK: [(GateType, &[usize]); 17] = [
+        (CX, &[2, 1]),
+        (H, &[2]),
+        (CX, &[1, 2]),
+        (Tdg, &[2]),
+        (CX, &[0, 2]),
+        (T, &[2]),
+        (CX, &[1, 2]),
+        (Tdg, &[2]),
+        (CX, &[0, 2]),
+        (T, &[1]),
+        (T, &[2]),
+        (H, &[2]),
+        (CX, &[0, 1]),
+        (T, &[0]),
+        (Tdg, &[1]),
+        (CX, &[0, 1]),
+        (CX, &[2, 1]),
+    ];
+    let n = circuit.num_qubits;
+    if n < 3 || n.is_multiple_of(2) || backend.num_qubits != n {
+        return None;
+    }
+    let (last, prefix) = circuit.operations.split_last()?;
+    let start = prefix
+        .iter()
+        .position(|op| matches!(op, Operation::Gate { name: CX, .. }))?;
+    let (control_h, preparation) = prefix.get(..start)?.split_last()?;
+    let Operation::Gate {
+        name: H,
+        qubits,
+        params,
+    } = control_h
+    else {
+        return None;
+    };
+    let [control] = qubits.as_slice() else {
+        return None;
+    };
+    if !params.is_empty() || control_h != last || *control >= n || !preparation.iter().all(|op| {
+        matches!(op, Operation::Gate { name, qubits, .. } if qubits.len() == 1 && !matches!(name, GateType::Custom(_)))
+    }) {
+        return None;
+    }
+    let body = &prefix[start..];
+    if body.len() != (n / 2).checked_mul(BLOCK.len())? {
+        return None;
+    }
+    let mut initial = vec![usize::MAX; n];
+    initial[*control] = 2;
+    for (i, block) in body.chunks_exact(BLOCK.len()).enumerate() {
+        let Operation::Gate { qubits, .. } = &block[0] else {
+            return None;
+        };
+        let [b, a] = qubits.as_slice() else {
+            return None;
+        };
+        if a == b || initial.get(*a) != Some(&usize::MAX) || initial.get(*b) != Some(&usize::MAX) {
+            return None;
+        }
+        let logical = [*control, *a, *b];
+        if !block
+            .iter()
+            .zip(BLOCK.iter())
+            .all(|(gate, (expected, roles))| {
+                matches!(gate, Operation::Gate { name, qubits, params }
+                if name == expected && params.is_empty()
+                    && qubits.iter().copied().eq(roles.iter().map(|&role| logical[role])))
+            })
+        {
+            return None;
+        }
+        initial[*a] = if i == 0 { 0 } else { 2 * (i + 1) };
+        initial[*b] = 2 * i + 1;
+    }
+    if backend.coupling_map.edge_count() != 2 * (n - 1)
+        || !(0..n - 1)
+            .all(|i| backend.has_directed_edge(i, i + 1) && backend.has_directed_edge(i + 1, i))
+    {
+        return None;
+    }
+    Some(initial)
+}
+
 /// One deterministic routing problem, scoped to a single layout-discovery call.
 /// Forward and reversed graphs have separate caches: a placement alone is not
 /// a key for both problems. No candidate requests or tie decisions are skipped.
@@ -310,12 +402,15 @@ impl SabreLayoutPass {
 
         let num_logical = circuit.num_qubits;
         let num_physical = self.backend.num_qubits;
+        let given = cfg!(feature = "shared-fredkin-placement")
+            .then(|| property_set.get::<Vec<usize>>(FREDKIN_LAYOUT).cloned())
+            .flatten();
         // As in the greedy cost model, use undirected edges and the first two
-        // operands. All dependencies point forward in circuit order. If all
-        // interactions fit the identity placement, the greedy traversal can
-        // execute every frontier without a SWAP and stops at its first trial.
+        // operands. Identity placement is optimal when all interactions are
+        // already adjacent. A detected Fredkin chain supplies its own layout.
         if memoize
-            && (self.backend.is_fully_connected()
+            && (given.is_some()
+                || self.backend.is_fully_connected()
                 || circuit.operations.iter().all(|op| match op {
                     Operation::Gate { qubits, .. } => match qubits.as_slice() {
                         [left, right, ..] => self.backend.is_adjacent(*left, *right),
@@ -324,7 +419,10 @@ impl SabreLayoutPass {
                     _ => true,
                 }))
         {
-            property_set.insert("sabre_initial_layout", (0..num_logical).collect::<Vec<_>>());
+            property_set.insert(
+                "sabre_initial_layout",
+                given.unwrap_or_else(|| (0..num_logical).collect::<Vec<_>>()),
+            );
             if retain_candidates {
                 property_set.insert(
                     "sabre_refined_layout_candidates",
@@ -456,6 +554,65 @@ fn random_layout(num_logical: usize, num_physical: usize, seed: u64) -> Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fredkin_chain() -> Circuit {
+        let mut qasm =
+            "OPENQASM 2.0; include \"qelib1.inc\"; qreg q[5]; ry(0.3) q[4]; h q[2]; ".to_owned();
+        for (a, b) in [(4, 0), (1, 3)] {
+            qasm.push_str(&format!(
+                "cx q[{b}],q[{a}]; h q[{b}]; cx q[{a}],q[{b}]; tdg q[{b}]; \
+                 cx q[2],q[{b}]; t q[{b}]; cx q[{a}],q[{b}]; tdg q[{b}]; \
+                 cx q[2],q[{b}]; t q[{a}]; t q[{b}]; h q[{b}]; cx q[2],q[{a}]; \
+                 t q[2]; tdg q[{a}]; cx q[2],q[{a}]; cx q[{b}],q[{a}]; "
+            ));
+        }
+        qasm.push_str("h q[2];");
+        crate::parser::parse_qasm(&qasm).unwrap()
+    }
+
+    #[test]
+    fn shared_fredkin_layout_requires_exact_recognition_and_line() {
+        let source = fredkin_chain();
+        let backend = Backend::linear(5);
+        let placement = shared_fredkin_placement(&source, &backend).unwrap();
+        assert_eq!(placement, [1, 4, 2, 3, 0]);
+        assert!(shared_fredkin_placement(&source, &Backend::all_to_all(5)).is_none());
+        let mut directed = Backend::new("one direction", 5);
+        directed.set_coupling_map([(0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert!(shared_fredkin_placement(&source, &directed).is_none());
+
+        let mut changed = source.clone();
+        let Operation::Gate { name, .. } = &mut changed.operations[5] else {
+            panic!("expected a T-dagger gate")
+        };
+        assert_eq!(*name, GateType::Tdg);
+        *name = GateType::T;
+        assert!(shared_fredkin_placement(&changed, &backend).is_none());
+        let mut interrupted = source.clone();
+        interrupted
+            .operations
+            .insert(3, interrupted.operations[0].clone());
+        assert!(shared_fredkin_placement(&interrupted, &backend).is_none());
+
+        if cfg!(feature = "shared-fredkin-placement") {
+            let pass = SabreLayoutPass {
+                backend,
+                num_trials: 10,
+                num_iterations: 3,
+            };
+            let mut properties = PropertySet::new();
+            properties.insert(FREDKIN_LAYOUT, placement.clone());
+            assert_eq!(pass.try_run(&source, &mut properties).unwrap(), source);
+            assert_eq!(
+                properties.get::<Vec<usize>>("sabre_initial_layout"),
+                Some(&placement)
+            );
+            assert_eq!(
+                properties.get::<usize>("layout_route_evaluations"),
+                Some(&0)
+            );
+        }
+    }
 
     fn interacting_circuit() -> Circuit {
         let mut circuit = Circuit::new(4, 0);

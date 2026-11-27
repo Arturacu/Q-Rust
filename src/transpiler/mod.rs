@@ -1385,6 +1385,7 @@ fn prefer_late_fusion(candidate: &LoweredCandidate, original: &LoweredCandidate)
 #[derive(PartialEq, Eq)]
 struct RoutingContextKey {
     logical_permutation: Option<Vec<usize>>,
+    fredkin_placement: Option<Vec<usize>>,
     // Bit identity prevents floating metadata from silently merging branches.
     numerical_budget: (usize, usize, u64, u64),
     optimization_level: u8,
@@ -1409,6 +1410,9 @@ impl RoutingContextKey {
         Self {
             logical_permutation: properties
                 .get::<Vec<usize>>("logical_output_permutation")
+                .cloned(),
+            fredkin_placement: properties
+                .get::<Vec<usize>>(layout::FREDKIN_LAYOUT)
                 .cloned(),
             numerical_budget: (
                 budget.accepted,
@@ -1675,6 +1679,10 @@ fn route_and_lower(
         preparation
             .property_set
             .insert("routing_shortest_path_fallback", true);
+    } else if let Some(placement) = prefix_properties.get::<Vec<usize>>(layout::FREDKIN_LAYOUT) {
+        preparation
+            .property_set
+            .insert(layout::FREDKIN_LAYOUT, placement.clone());
     }
     numerical_policy::fork(prefix_properties, &mut preparation.property_set);
     if let Some(stats) = prefix_properties
@@ -2512,6 +2520,17 @@ fn compile_prefix(
         }
     }
     let mut optimization = build_pass_manager_for(config, Stage::Optimize)?;
+    if cfg!(feature = "shared-fredkin-placement") && config.optimization_level == 3 {
+        if let Some(placement) = config
+            .backend
+            .as_ref()
+            .and_then(|backend| layout::shared_fredkin_placement(prefix, backend))
+        {
+            optimization
+                .property_set
+                .insert(layout::FREDKIN_LAYOUT, placement);
+        }
+    }
     let optimized = run_stage(
         &mut optimization,
         prefix,
